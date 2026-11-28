@@ -1,3 +1,4 @@
+import { latexReferences } from './latex-references.ts';
 import { ReviewControls } from './ReviewControls.tsx';
 import { defaultReviewSettings } from '../shared/codex-options.ts';
 import { CloseProjectDialog } from './CloseProjectDialog.tsx';
@@ -14,7 +15,7 @@ import type { ComparisonVersion } from '../shared/contracts.ts';
 import { UsagePanel } from './UsagePanel.tsx';
 import { PaperEffortControl, ReviewModelButton } from './PaperEffortControl.tsx';
 import { traceInteraction } from './debug-interactions.ts';
-import type { ReplyAction, PaperReviewSettings } from '../shared/contracts.ts';
+import type { ReplyAction, PaperReviewSettings, ReviewRequest } from '../shared/contracts.ts';
 import { OutlineDialog } from './OutlineDialog.tsx';
 import { SourcePeek, type SourcePeekValue } from './SourcePeek.tsx';
 import { NavigationHistory } from './navigation-history.ts';
@@ -33,7 +34,7 @@ import { ReferencePanel, SourcesUsedPanel } from './ReferencePanel.tsx';
 import { ProjectFolderControl } from './ProjectFolderControl.tsx';
 import { BuildPreparationPanel } from './BuildPreparationPanel.tsx';
 import { QuestionPassage } from './QuestionPassage.tsx';
-import { linkQuestionToSelection } from '../shared/review.ts';
+import { linkQuestionToSelection, locate } from '../shared/review.ts';
 import { acceptanceWarning, bulkAcceptancePlan } from '../shared/acceptance.ts';
 import { dismissPendingComments, applyProposals } from './editor-state.ts';
 import type { BuildInputLimits, BuildInputPreparation } from '../shared/contracts.ts';
@@ -83,7 +84,7 @@ import type { Baseline, Effort, WaitingResult } from '../shared/contracts.ts';
 import { ResultInbox } from './result-inbox.ts';
 import { WaitingResults } from './WaitingResults.tsx';
 import { alternativesQuestion, quickAlternativeQuestion, deeperQuestion, quickQuestion, replyContext, reviewContext } from '../shared/codex-context.ts';
-import { SectionReview, reviewSections, type SectionProgress } from '../shared/section-review.ts';
+import { SectionReview, reviewSections, type SectionProgress, type SavedSectionReview } from '../shared/section-review.ts';
 import { CommentOverview } from './CommentOverview.tsx';
 import { ActionMenu } from './ActionMenu.tsx';
 import { ReviewConversationControl } from './ReviewConversationControl.tsx';
@@ -112,6 +113,11 @@ const highlights = ViewPlugin.fromClass(class {
 }, { decorations: v => v.decorations });
 const errorText = (e: unknown) => (e instanceof Error && e.name === 'ZodError' ? 'This review change exceeds a size/count limit or contains invalid data. The existing review was kept.' : e instanceof Error ? e.message : String(e)).replace(/^Error invoking remote method '[^']+': Error: /, '');
 
+function BulkAcceptButton({ text, comments, disabled, isText, accept }: { text: string; comments: Comment[]; disabled: boolean; isText: boolean; accept(): void }) {
+  // Detailed counts are needed only while this control is visible.
+  const plan = useMemo(() => bulkAcceptancePlan(text, comments), [text, comments]);
+  return <button disabled={disabled || !plan.ids.length} title={`${isText ? 'Apply without compiling.' : 'Compile once, then apply.'} ${plan.leftPending} other comments remain pending. One Undo restores all changes.`} onClick={accept}>Accept all applicable ({plan.ids.length})</button>;
+}
 export function App() {
   const [pdfReview, setPdfReview] = useState(false), [pdfSession, setPdfSession] = useState<PdfReviewSession | null>(null);
   const [pdfReviewBuilds, setPdfReviewBuilds] = useState<string[]>([]);
@@ -165,10 +171,31 @@ export function App() {
   const [reviewScope, setReviewScope] = useState<'document' | 'selection' | 'changes'>('document');
   const reviewChanges = reviewScope === 'changes';
   const [reviewSelection, setReviewSelection] = useState<{ from: number; to: number } | null>(null);
+  const [reviewNeedsReconnect, setReviewNeedsReconnect] = useState(false), [reviewConnectionVersion, setReviewConnectionVersion] = useState(0);
   const [reviewOptionsOpen, setReviewOptionsOpen] = useState(false), [reviewHasConversation, setReviewHasConversation] = useState(false);
+  const [reviewHistoryUnavailable, setReviewHistoryUnavailable] = useState(false);
   const [codexTask, setCodexTask] = useState('review');
   const [aiBusy, setAiBusy] = useState(false), [reviewOpen, setReviewOpen] = useState(false), [instructions, setInstructions] = useState<string>(reviewPresets[0].instructions);
+  const reviewOpener = useRef<HTMLButtonElement | null>(null), reviewType = useRef<HTMLSelectElement>(null);
+  useLayoutEffect(() => {
+    if (!reviewOpen) return;
+    reviewType.current?.focus({ preventScroll: true });
+    const dismiss = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.defaultPrevented || !(event.target instanceof Element)) return;
+      const panel = reviewType.current?.closest('[role="dialog"]');
+      if (!panel?.contains(event.target) && !view.current?.dom.contains(event.target)) return;
+      event.preventDefault();
+      const disclosure = event.target.closest('details[open]');
+      if (disclosure && panel?.contains(disclosure)) {
+        disclosure.removeAttribute('open');
+        disclosure.querySelector('summary')?.focus();
+      } else closeReviewForm();
+    };
+    window.addEventListener('keydown', dismiss);
+    return () => window.removeEventListener('keydown', dismiss);
+  }, [reviewOpen]);
   const [reviewMode, setReviewMode] = useState<ReviewMode>('continue');
+  const nextReviewMode: ReviewMode = reviewHistoryUnavailable ? 'fresh' : reviewMode;
   const [rejectionTarget, setRejectionTarget] = useState<string | null>(null);
   const [localEditsOnly, setLocalEditsOnly] = useState(true), [preserveVoice, setPreserveVoice] = useState(true);
   const [guidanceOpen, setGuidanceOpen] = useState(false), [savedPreferences, setSavedPreferences] = useState(defaultEditPreferences());
@@ -198,23 +225,25 @@ export function App() {
   const snapshotView = useRef(snapshotViewKey); snapshotView.current = snapshotViewKey;
   useEffect(() => { setSourcePeek(null); }, [snapshotViewKey]);
   const gate = useRef(new WorkGate(() => setLocked(gate.current.locked)));
-  const keyboardReviewFocus = useRef<{ element: HTMLElement; projectId: string } | null>(null);
+  const focusAfterCommit = useRef<{ element: HTMLElement; projectId: string; waitForBuild?: boolean } | null>(null);
   useEffect(() => {
     const focusChanged = (event: FocusEvent) => {
-      const pending = keyboardReviewFocus.current, target = event.target;
-      if (pending && target instanceof Node && target !== document.body && !pending.element.contains(target)) keyboardReviewFocus.current = null;
+      const pending = focusAfterCommit.current, target = event.target;
+      if (pending && target instanceof Node && target !== document.body && !pending.element.contains(target)) focusAfterCommit.current = null;
     };
     document.addEventListener('focusin', focusChanged);
     return () => document.removeEventListener('focusin', focusChanged);
   }, []);
   useLayoutEffect(() => {
-    if (busy || locked || gate.current.closing) return;
-    const pending = keyboardReviewFocus.current; keyboardReviewFocus.current = null;
-    // Committing briefly makes the app inert, which drops focus to body. Restore
-    // the comment rail after React unlocks it, unless the author focused elsewhere.
-    if (pending && pending.projectId === project?.id && pending.element.isConnected &&
+    const pending = focusAfterCommit.current;
+    if (!pending || locked || gate.current.closing || (busy && pending.waitForBuild)) return;
+    focusAfterCommit.current = null;
+    // The commit barrier can drop focus to the body. CodeMirror also needs
+    // its selection restored before the next keystroke.
+    if (pending.projectId === project?.id && pending.element.isConnected &&
         document.activeElement === document.body && !pending.element.closest('[inert]')) {
-      pending.element.focus({ preventScroll: true });
+      if (view.current?.contentDOM === pending.element) view.current.focus();
+      else pending.element.focus({ preventScroll: true });
     }
   }, [busy, locked, project?.id]);
   const writer = useRef(new RecoveryWriter<BufferInput>(value => window.editor.persist(value), e => setError('Recovery could not be saved: ' + errorText(e))));
@@ -251,6 +280,16 @@ export function App() {
   const [paperInstructions, setPaperInstructions] = useState(''), [savedInstructions, setSavedInstructions] = useState('');
   const guidanceDirty = paperInstructions !== savedInstructions || localEditsOnly !== savedPreferences.localEditsOnly || preserveVoice !== savedPreferences.preserveVoice;
   const [contextText, setContextText] = useState(''), [contextOpen, setContextOpen] = useState(false), [overviewOpen, setOverviewOpen] = useState(false);
+  const contextDialog = useRef<HTMLElement>(null);
+  useDialogFocus(contextDialog, () => setContextOpen(false), { open: contextOpen });
+  const [savedSections, setSavedSections] = useState<SavedSectionReview | null>(null);
+  useEffect(() => {
+    let active = true;
+    setSavedSections(null);
+    if (reviewOpen && project) void window.editor.savedSectionReview(project.id)
+      .then(saved => { if (active) setSavedSections(saved); }).catch(e => { if (active) setError(errorText(e)); });
+    return () => { active = false; };
+  }, [reviewOpen, project?.id]);
   const [sectionProgress, setSectionProgress] = useState<SectionProgress | null>(null), sectionRun = useRef<SectionReview | null>(null);
   const [toolbarCollapsed, setToolbarCollapsed] = useState(false), [paneSizes, setPaneSizes] = useState([.28, .33, .39]);
   const comparisonPosition = useRef<ComparisonPosition>({}), workspace = useRef<HTMLDivElement>(null);
@@ -290,14 +329,19 @@ export function App() {
     try { proposalChanges(current.text, c); return true; } catch { return false; }
   };
   inbox.current ??= new ResultInbox({ api: window.editor, input, locked: () => gate.current.locked, autoAddComments: () => autoAddRef.current, begin: () => gate.current.begin('results'),
-    install: items => { view.current?.dispatch({ effects: loadComments.of(items), annotations: Transaction.addToHistory.of(false) }); if (!activeRef.current) choose(visibleCommentId(items, null, historyRef.current, laterRef.current), false); },
+    install: (items, result) => {
+      view.current?.dispatch({ effects: loadComments.of(items), annotations: Transaction.addToHistory.of(false) });
+      const active = activeRef.current;
+      const reassessed = result.kind === 'review' && result.reassessment && result.reassessment.commentId === active &&
+        items.some(c => c.id === active && c.reassessedAt === result.createdAt);
+      if (!active || reassessed) choose(visibleCommentId(items, reassessed ? result.comments[0]?.id ?? null : null, historyRef.current, laterRef.current), false);
+    },
     canAct: c => canActOnComment.current(c), ready: (id, delivery) => window.editor.commentReady(id, delivery),
     flush, changed: (items, notices, working) => { setWaiting(items); setWaitingNotices(notices); setInboxBusy(working); },
     error: e => setError('A Codex result remains available in waiting results. ' + errorText(e)) });
   useEffect(() => { if (project && !locked) void inbox.current!.refresh(); }, [project?.id, locked, autoAddComments]);
   useEffect(() => { inbox.current!.checkReady(); }, [busy, locked, aiBusy, discussionBusy, effortBusy, attachmentBusy, attachmentPending, sectionProgress?.phase, comments]);
   useEffect(() => { setCandidatePosition({ page: 1, zoom: pdfPosition.zoom }); }, [candidateBuild?.id]);
-  const bulkPlan = useMemo(() => bulkAcceptancePlan(text, comments), [text, comments]);
   const pending = comments.filter(c => c.decision === 'open'), laterCount = pending.filter(c => c.later).length, visible = comments.filter(c => commentVisible(c, showHistory, laterOnly));
   const inspecting = inspection && comments.find(c => c.id === inspection.id && c.decision === 'applied');
   const active = pdfReview ? comments.find(c => c.id === activeId) : inspecting || visible.find(c => c.id === activeId), dirty = !!project && text !== savedText;
@@ -306,7 +350,7 @@ export function App() {
   const previewPdfStatus = preview?.build && previewInspection?.buildId === preview.build.id ? previewInspection.status : 'checking';
   const previewPdfCurrent = previewCurrent && previewPdfStatus === 'valid';
   const previewPdfLabel = !previewCurrent || previewPdfStatus === 'changed' ? 'Preview out of date' : previewPdfStatus === 'unavailable' ? 'Preview inputs unavailable' : previewPdfStatus === 'checking' ? 'Checking preview inputs…' : 'Preview · not applied';
-  useEffect(() => { view.current?.dispatch({ effects: language.current.reconfigure(docMode === 'latex' ? [StreamLanguage.define(stex), syntaxHighlighting(defaultHighlightStyle), bracketMatching()] : []) }); }, [docMode, project?.id]);
+  useEffect(() => { view.current?.dispatch({ effects: language.current.reconfigure(docMode === 'latex' ? [StreamLanguage.define(stex), syntaxHighlighting(defaultHighlightStyle), bracketMatching(), latexReferences] : []) }); }, [docMode, project?.id]);
 
   useEffect(() => {
     setAttachmentPreview(null); setAttachmentPending(false); setAttachmentBusy(false); setAttachmentsOpen(false); setFeedbackOpen(false); setFeedbackContextId(undefined); setReferenceState({ roots: [], notices: [] }); setSourcesOpen(false);
@@ -315,7 +359,7 @@ export function App() {
   }, [project?.id]);
   function input(): BufferInput | null {
     const p = projectRef.current, editor = view.current, review = reviewRef.current;
-    return p && review ? { projectId: p.id, text: editor ? editor.state.doc.toString() : p.text, review: { ...review, activeId: activeRef.current, comments: editor ? editor.state.field(commentsField) : review.comments } } : null;
+    return p && review ? { projectId: p.id, text: editor ? editor.state.doc.toString() : p.text, review: { ...review, comments: editor ? editor.state.field(commentsField) : review.comments } } : null;
   }
   function validateTransaction(transaction: Transaction) {
     const current = input();
@@ -355,12 +399,13 @@ export function App() {
     setPasteRequest(0); setAttachmentsOpen(false); attachmentReturnReview.current = false;
     navigationHistory.current.clear(); setCanGoBack(false); setOutlineOpen(false); setSourcePeek(null);
     setChangeEvents({ accepted: 0, saved: 0 });
-    keyboardReviewFocus.current = null;
+    focusAfterCommit.current = null;
     cancelPdfNavigation(); view.current?.destroy(); view.current = null;
     const saved = p.workspace ?? defaultWorkspace(); workspaceValues.current = saved; restoredSource.current = p.workspace?.source ?? null; lastSource.current = saved.source; lastReviewTop.current = 0;
     projectRef.current = p; reviewRef.current = p.review; activeRef.current = p.review.activeId;
+    setReviewHistoryUnavailable(false);
     setPdfReview(false); setPdfSession(null); setPdfReviewBuilds([]); setPdfReviewExports(null); setFilesOpen(false); setChangesExport(null); setInspection(null); setActiveId(p.review.activeId); setProject(p); setEngine(p.engine); setEffort(p.effort); setFastMode(p.fastMode ?? defaultReviewSettings.fastMode);
-    setReviewMode('continue'); setReviewHasConversation(false); setReviewScope('document'); setReviewSelection(null); setReviewOptionsOpen(false); setReviewOutcome(null); setWaitingScope(null); setRejectionTarget(null); setGuidanceOpen(false); setSavedPreferences(p.editPreferences ?? defaultEditPreferences()); setLocalEditsOnly(p.editPreferences?.localEditsOnly ?? true); setPreserveVoice(p.editPreferences?.preserveVoice ?? true); setPaperInstructions(p.paperInstructions ?? ''); setSavedInstructions(p.paperInstructions ?? ''); setSectionProgress(null);
+    setReviewMode('continue'); setReviewHasConversation(false); setReviewNeedsReconnect(false); setReviewScope('document'); setReviewSelection(null); setReviewOptionsOpen(false); setReviewOutcome(null); setWaitingScope(null); setRejectionTarget(null); setGuidanceOpen(false); setSavedPreferences(p.editPreferences ?? defaultEditPreferences()); setLocalEditsOnly(p.editPreferences?.localEditsOnly ?? true); setPreserveVoice(p.editPreferences?.preserveVoice ?? true); setPaperInstructions(p.paperInstructions ?? ''); setSavedInstructions(p.paperInstructions ?? ''); setSectionProgress(null);
     setContextOpen(false); setContextText(''); setOverviewOpen(false); setInboxOpen(false); setBaseline(p.baseline); setCompareOpen(false); comparisonPosition.current = {};
     setComparisonVersions([]); comparisonRefresh.current++;
     setDocMode(mode); setRepresentation(mode === 'text' ? 'text' : 'pdf'); setSessionText(p.sessionBaseline?.text ?? p.text); setComparisonBase(p.baseline ? 'pinned' : 'session'); setPreview(null); previewCache.current = null;
@@ -513,7 +558,7 @@ export function App() {
       setStatus(`${count} comments rejected · Kept in History; Undo restores them`); setError('');
     } catch (e) { setError(errorText(e)); }
   }
-  function choose(id: string | null, reveal = true, follow = false) {
+  function choose(id: string | null, reveal = true, follow = false, remember = true) {
     if (gate.current.locked) return;
     if (id && id !== activeRef.current) traceInteraction('comment-select', { projectId: projectRef.current?.id, commentId: id });
     if (inspection) setStatus('Ready');
@@ -522,6 +567,7 @@ export function App() {
     cancelPdfNavigation();
     const items = view.current?.state.field(commentsField) ?? [];
     if (id !== null) id = visibleCommentId(items, id, historyRef.current, laterRef.current);
+    if (remember && reviewRef.current) reviewRef.current = { ...reviewRef.current, activeId: id };
     activeRef.current = id; setActiveId(id); const editor = view.current;
     if (!editor) return;
     const c = editor.state.field(commentsField).find(c => c.id === id);
@@ -587,6 +633,14 @@ export function App() {
       appendReview([comment]); setNotesOpen(true); setError(''); setStatus('Comment added to the selected passage');
     } catch (e) { setError(errorText(e)); }
   }
+  function returnToPending(c: Comment) {
+    const editor = view.current;
+    if (!editor || (c.decision !== 'dismissed' && c.decision !== 'resolved')) return;
+    const restored = locate(editor.state.doc.toString(), { ...c, decision: 'open', later: false }, true);
+    if (!patch(c.id, restored, true)) return;
+    historyRef.current = false; laterRef.current = false; setShowHistory(false); setLaterOnly(false);
+    choose(c.id); setStatus('Returned to pending');
+  }
   function finishComment(decision: 'dismissed' | 'resolved') {
     const c = view.current?.state.field(commentsField).find(c => c.id === activeRef.current);
     if (c?.decision === 'open' && patch(c.id, { decision }, true)) { traceInteraction(decision === 'dismissed' ? 'reject' : 'resolve', { projectId: projectRef.current?.id, commentId: c.id }); move(1); }
@@ -610,6 +664,7 @@ export function App() {
   function selectPdfReviewComment(id: string) {
     if (gate.current.locked) return;
     if (activeRef.current !== id) setNotesOpen(false);
+    if (reviewRef.current) reviewRef.current = { ...reviewRef.current, activeId: id };
     activeRef.current = id; setActiveId(id); setInspection(null);
     view.current?.dispatch({ effects: selectComment.of(id) });
   }
@@ -640,7 +695,7 @@ export function App() {
     if (!project || !host.current) return;
     const state = initialState(project.text, project.review.comments, () => setError('This edit would exceed the source size limit. The existing source was kept.'));
     const editor = new EditorView({ parent: host.current, dispatchTransactions, state: state.update({ effects: StateEffect.appendConfig.of([
-      activeField, highlights, lineNumbers(), EditorView.lineWrapping, drawSelection(), language.current.of(documentMode(project.text) === 'latex' ? [StreamLanguage.define(stex), syntaxHighlighting(defaultHighlightStyle), bracketMatching()] : []),
+      activeField, highlights, lineNumbers(), EditorView.lineWrapping, drawSelection(), language.current.of(documentMode(project.text) === 'latex' ? [StreamLanguage.define(stex), syntaxHighlighting(defaultHighlightStyle), bracketMatching(), latexReferences] : []),
       EditorState.transactionFilter.of(tr => gate.current.locked && (tr.docChanged || tr.effects.some(e => e.is(loadComments) || e.is(patchComments) || e.is(alterComments))) ? [] : tr),
       keymap.of([{ key: 'Mod-f', run: () => { openFind(); return true; } }, { key: 'Mod-z', run: () => { doHistory(); return true; }, shift: () => { doHistory(true); return true; } }, { key: 'Mod-y', run: () => { doHistory(true); return true; } }, ...defaultKeymap,
         ...historyKeymap.map(binding => ({ ...binding, run: (editor: EditorView) => { if (!gate.current.locked) binding.run?.(editor); return true; } }))
@@ -677,7 +732,8 @@ export function App() {
       } })
     ]) }).state });
     view.current = editor; setComments(editor.state.field(commentsField)); setCanUndo(false);
-    choose(project.review.activeId ?? project.review.comments.find(c => c.decision === 'open')?.id ?? null, !project.workspace);
+    // Showing the first available comment must not dirty an otherwise untouched review.
+    choose(project.review.activeId ?? project.review.comments.find(c => c.decision === 'open')?.id ?? null, !project.workspace, false, false);
     const position = restoredSource.current;
     if (position && editor.dom.getClientRects().length) { restoredSource.current = null; restoreSourcePosition(editor, position); }
     return () => { if (view.current === editor) { editor.destroy(); view.current = null; } };
@@ -685,21 +741,38 @@ export function App() {
   useEffect(() => { if (project) void refreshComparison(project.id); }, [project?.id]);
   useEffect(() => {
     const done = gate.current.begin('project'); if (!done) return;
-    void window.editor.resumeProject().then(p => { if (p) load(p); }).catch(e => setError(errorText(e))).finally(done);
+    void window.editor.resumeProject().then(async opened => {
+      if (opened && 'kind' in opened && gate.current.closing) { await window.editor.cancelTextImport(opened.id); return; }
+      const p = opened && 'kind' in opened ? await textImport.current!.request(opened) : opened;
+      if (p) load(p);
+    }).catch(e => setError(errorText(e))).finally(done);
   }, []);
   useEffect(() => {
     const current = input(); if (current && !gate.current.locked) writer.current.schedule(current);
   }, [project?.id, text, comments, activeId]);
   useEffect(() => { scheduleWorkspace(); }, [project?.id, pdfPosition, pdfOpen, commentsHidden, paneSizes, toolbarCollapsed, changesOpen, layout, classic, classicSurface, compactTab, displayName, followComments, laterOnly, showHistory, autoAddComments, build?.id]);
   useEffect(() => () => { writer.current.clearTimers(); workspaceWriter.current.clearTimers(); }, []);
-  async function close(toHome = false, confirmed = false) {
+  async function close(toHome = false, confirmed = false, saveFile = false) {
     if (toHome && !projectRef.current) return;
-    if (cleanupActive.current) return;
+    if (cleanupActive.current || gate.current.closing) {
+      if (!toHome) {
+        const message = 'Finish the current close or cleanup operation, then close this window.';
+        setError(message); await window.editor.closeFailed(message);
+      }
+      return;
+    }
     if (toHome && !confirmed) { setCloseProjectOpen(true); return; }
     if (previewJob.current) previewJob.current.cancelled = true;
     if (preambleRun.current) preambleRun.current.cancelled = true;
     if (buildRun.current) buildRun.current.cancelled = true;
-    try { await gate.current.close(() => Promise.all([textImport.current!.cancel(), window.editor.cancelBuild(), window.editor.cancelChat(), window.editor.cancelAnchorRepair(), sectionRun.current ? sectionRun.current.stop() : window.editor.cancelCodex()]), async () => { await flush(); await flushWorkspace(toHome); }, async () => {
+    try { await gate.current.close(() => Promise.all([textImport.current!.cancel(), window.editor.cancelBuild(), window.editor.cancelChat(), window.editor.cancelAnchorRepair(), sectionRun.current ? sectionRun.current.stop() : window.editor.cancelCodex()]), async () => {
+      if (saveFile) {
+        const finalDraft = input();
+        if (!finalDraft) throw new Error('The draft is unavailable for saving.');
+        await saveSource(finalDraft);
+      } else await flush();
+      await flushWorkspace();
+    }, async () => {
       if (toHome) {
         await window.editor.closeProject(projectRef.current!.id);
         // A fresh renderer clears all paper panels, chat context and late UI
@@ -707,11 +780,12 @@ export function App() {
         window.location.reload();
       } else await window.editor.finishClose();
     }); }
-    catch (e) { setError((toHome ? 'The project stayed open because closing could not finish: ' : 'The window stayed open because closing could not finish: ') + errorText(e) + ' Retry Save or export your source.'); if (confirmed) throw e; }
+    catch (e) { setError((toHome ? 'The project stayed open because closing could not finish: ' : 'The window stayed open because closing could not finish: ') + errorText(e) + ' Retry Save or export your source.'); if (!toHome) await window.editor.closeFailed(errorText(e)); if (confirmed) throw e; }
   }
   async function prepareProjectCleanup(): Promise<CleanupPreview> {
     const id = projectRef.current!.id;
     if (cleanupActive.current) return window.editor.previewProjectCleanup(id);
+    await window.editor.reserveCleanup();
     if (previewJob.current) previewJob.current.cancelled = true;
     if (preambleRun.current) preambleRun.current.cancelled = true;
     if (buildRun.current) buildRun.current.cancelled = true;
@@ -726,6 +800,7 @@ export function App() {
   }
   async function listDataCleanup(mode: CleanupMode, days: number): Promise<CleanupPapers> {
     if (cleanupActive.current) return window.editor.listCleanupPapers({ mode, days });
+    await window.editor.reserveCleanup();
     let result: CleanupPapers | undefined;
     try {
       await gate.current.close(() => Promise.all([window.editor.cancelBuild(), window.editor.cancelChat(), window.editor.cancelAnchorRepair(), sectionRun.current ? sectionRun.current.stop() : window.editor.cancelCodex()]), async () => { await flush(); await flushWorkspace(true); }, async () => {
@@ -774,23 +849,35 @@ export function App() {
     return () => { disposed = true; clearTimeout(retry); window.removeEventListener('focus', focused); };
   }, [project?.id, preview?.build?.id, preview?.candidate.text, preview?.state, showPdf, compareOpen, representation, busy]);
 
-  async function open(demo = false, reload = false, draft = false, recentId?: string) {
+  async function open(demo = false, reload = false, draft = false, recentId?: string, locate = false) {
     const done = gate.current.begin('project'); if (!done) return;
     try {
-      await flush(); await flushWorkspace(); if (gate.current.closing) return;
-      const opened = recentId ? await window.editor.openRecentProject(recentId) : reload && projectRef.current ? await window.editor.reload(projectRef.current.id) : draft ? await window.editor.openDraft() : demo ? await window.editor.openDemo() : await window.editor.openProject();
+      // Locating uses a native picker and keeps a stale paper's live draft in its own window.
+      if (!locate) { await flush(); await flushWorkspace(); }
+      if (gate.current.closing) return;
+      const opened = recentId ? await window.editor.openRecentProject(recentId) : reload && projectRef.current ? await window.editor.reload(projectRef.current.id) : draft ? await window.editor.openDraft() : demo ? await window.editor.openDemo() : await window.editor.openProject(locate);
       if (opened && 'kind' in opened && gate.current.closing) { await window.editor.cancelTextImport(opened.id); return; }
       const p = opened && 'kind' in opened ? await textImport.current!.request(opened) : opened;
       if (p) { load(p); if (demo) setStatus('Sample · prepared feedback'); if (draft) setStatus('New draft'); }
     } catch (e) { setError(errorText(e)); } finally { done(); }
   }
-  async function save(reportFailure = false) {
+  async function saveSource(captured: BufferInput) {
+    await writer.current.flush(captured);
+    const saved = await window.editor.save(captured);
+    if (projectRef.current?.id !== captured.projectId) return;
+    if (saved?.baseline) { projectRef.current.baseline = saved.baseline; setBaseline(saved.baseline); setComparisonBase('pinned'); }
+    if (saved?.historyNotice) setNotice(saved.historyNotice);
+    setSavedText(captured.text); setChangeEvents(p => ({ ...p, saved: p.saved + 1 })); setStatus('Saved'); setError('');
+  }
+  async function save() {
     const captured = input(); if (!captured) return;
     const done = gate.current.begin('save'); if (!done) return;
-    try { await gate.current.commit(async () => { await writer.current.flush(captured); const saved = await window.editor.save(captured);
-        if (saved?.baseline && projectRef.current?.id === captured.projectId) { projectRef.current.baseline = saved.baseline; setBaseline(saved.baseline); setComparisonBase('pinned'); }
-        if (saved?.historyNotice) setNotice(saved.historyNotice); }); if (projectRef.current?.id === captured.projectId) { setSavedText(captured.text); setChangeEvents(p => ({ ...p, saved: p.saved + 1 })); setStatus('Saved'); setError(''); } }
-    catch (e) { setError(errorText(e)); if (reportFailure) throw e; } finally { done(); }
+    const focused = document.activeElement;
+    if (focused instanceof HTMLElement && focused !== document.body) {
+      focusAfterCommit.current = { element: focused, projectId: captured.projectId };
+    }
+    try { await gate.current.commit(() => saveSource(captured)); }
+    catch (e) { setError(errorText(e)); } finally { done(); }
   }
   async function exportSource(recovered = false, format?: 'tex' | 'txt') {
     const choice = recovered ? recovery?.choices[recoveryChoice] : undefined;
@@ -907,7 +994,7 @@ export function App() {
     const done = gate.current.begin('build'); if (!done) return;
     const job = { cancelled: false }; buildRun.current = job;
     const stopped = () => job.cancelled || gate.current.closing;
-    if (keyboardRail) keyboardReviewFocus.current = { element: keyboardRail, projectId: captured.projectId };
+    if (keyboardRail) focusAfterCommit.current = { element: keyboardRail, projectId: captured.projectId, waitForBuild: true };
     let applied = false;
     setWarningAcceptance(null); setBusy(true); setError(''); setStatus(c ? `Checking ${ids.length === 1 ? 'the complete suggestion' : `${ids.length} suggestions together`}…` : 'Compiling the current source…');
     try {
@@ -1168,7 +1255,7 @@ export function App() {
     if (!c) { setError('This suggestion is no longer available.'); return; }
     // Share the acceptance/build slot so a checked candidate cannot race this edit.
     const done = gate.current.begin('build'); if (!done) return;
-    if (keyboardRail) keyboardReviewFocus.current = { element: keyboardRail, projectId: captured.projectId };
+    if (keyboardRail) focusAfterCommit.current = { element: keyboardRail, projectId: captured.projectId, waitForBuild: true };
     let applied = false; const began = performance.now();
     setBusy(true); setError(''); setStatus('Applying the suggestion without compiling…');
     try {
@@ -1273,17 +1360,24 @@ export function App() {
     const restored = after.find(c => c.id === id); laterRef.current = !!restored?.later && restored.decision === 'open'; setLaterOnly(laterRef.current);
     choose(visibleCommentId(after, id, historyRef.current, laterRef.current)); setNotice(''); setStatus(forward ? 'Redid the last edit' : 'Undid the last edit'); return true;
   }
-  function menuHistory(forward: boolean) {
+  function menuHistory(forward: boolean, fieldsOnly = false) {
     if (gate.current.locked) return;
     // Proposal, note and Find fields keep their own native text-edit history.
     const focused = document.activeElement;
     if (focused instanceof HTMLInputElement || focused instanceof HTMLTextAreaElement) document.execCommand(forward ? 'redo' : 'undo');
-    else doHistory(forward);
+    else if (!fieldsOnly) doHistory(forward);
   }
-  async function saveInstructions() {
+  async function saveInstructions(instructions = paperInstructions) {
     const p = projectRef.current; if (!p || aiBusy) return;
     const done = gate.current.begin('instructions'); if (!done) return;
-    try { const preferences = { localEditsOnly, preserveVoice }; await window.editor.setPaperGuidance(p.id, paperInstructions, preferences); p.paperInstructions = paperInstructions; p.editPreferences = preferences; setSavedInstructions(paperInstructions); setSavedPreferences(preferences); setStatus('Paper guidance saved · applies to reviews, discussions and paper chat'); }
+    try {
+      const preferences = { localEditsOnly, preserveVoice };
+      await window.editor.setPaperGuidance(p.id, instructions, preferences);
+      if (projectRef.current?.id !== p.id) return;
+      p.paperInstructions = instructions; delete p.unconfirmedInstructions; p.editPreferences = preferences;
+      setPaperInstructions(instructions); setSavedInstructions(instructions); setSavedPreferences(preferences);
+      setStatus('Paper instructions saved');
+    }
     catch (e) { setError(errorText(e)); } finally { done(); }
   }
   function resizePane(index: number, pixels: number, neighbor = index + 1) {
@@ -1315,7 +1409,7 @@ export function App() {
     try { await flush(); return await window.editor.prepareFeedback({ ...values, projectId: captured.projectId, text: captured.text }); }
     finally { done(); }
   }
-  async function convertFeedback(record: FeedbackRecord, all: boolean) {
+  async function convertFeedback(record: FeedbackRecord, all: boolean, onBatch: (saved: FeedbackRecord) => void) {
     const epoch = codexCancelEpoch.current;
     const captured = input(); if (!captured) throw new Error('Open a paper first.');
     const done = gate.current.begin('codex'); if (!done || aiBusy) { done?.(); throw new Error('Wait for the current Codex request.'); }
@@ -1325,6 +1419,8 @@ export function App() {
       do {
         setContextText(JSON.stringify(feedbackBatchContext(result), null, 2));
         result = await window.editor.resumeFeedback({ projectId: captured.projectId, id: record.id, all: false });
+        if (projectRef.current?.id !== captured.projectId) break;
+        onBatch(result);
         if (autoAddRef.current && !gate.current.closing) {
           const current = input();
           if (current?.projectId === captured.projectId) {
@@ -1347,12 +1443,29 @@ export function App() {
     }
     finally { done(); }
   }
-  function toggleReview() {
-    if (!reviewOpen) {
-      setReviewScope(view.current?.state.selection.main.empty ? 'document' : 'selection');
-      setReviewOptionsOpen(false);
-    }
-    setReviewOpen(open => !open);
+  async function reconnectReview() {
+    const projectId = projectRef.current?.id;
+    if (!projectId || busy || aiBusy || locked) return;
+    const done = gate.current.begin('codex'); if (!done) return;
+    setAiBusy(true);
+    try {
+      await window.editor.reconnectReview(projectId);
+      if (gate.current.closing || projectRef.current?.id !== projectId) return;
+      setReviewMode('continue'); setReviewNeedsReconnect(false); setReviewHasConversation(true);
+      setReviewConnectionVersion(value => value + 1); setError(''); setReviewOpen(true);
+      setStatus('Review reconnected · Saved history is available · Continue review when ready');
+    } catch (e) { if (!gate.current.closing) setError(errorText(e)); }
+    finally { setAiBusy(false); done(); }
+  }
+  function closeReviewForm() {
+    setReviewOpen(false);
+    reviewOpener.current?.focus({ preventScroll: true });
+  }
+  function toggleReview(opener: HTMLButtonElement) {
+    if (reviewOpen) { closeReviewForm(); return; }
+    reviewOpener.current = opener;
+    setReviewScope(view.current?.state.selection.main.empty ? 'document' : 'selection');
+    setReviewOptionsOpen(false); setReviewOpen(true);
   }
   function reviewRequest() {
     const captured = input(), selection = view.current?.state.selection.main;
@@ -1363,7 +1476,7 @@ export function App() {
       if (!reference) throw new Error('Choose a comparison version first.');
       changedReview(reference.text, captured.text, reference.name);
     }
-    return { ...(reviewChanges ? { changesSince: reference!.sourceHash } : {}), projectId: captured.projectId, text: captured.text, from: reviewScope === 'selection' ? selection.from : 0, to: reviewScope === 'selection' ? selection.to : captured.text.length, instructions, conversationMode: reviewMode, localEditsOnly, autoAddComments, attachmentPreviewId: attachmentPreview?.id, requestId: crypto.randomUUID() };
+    return { ...(reviewChanges ? { changesSince: reference!.sourceHash } : {}), projectId: captured.projectId, text: captured.text, from: reviewScope === 'selection' ? selection.from : 0, to: reviewScope === 'selection' ? selection.to : captured.text.length, instructions, conversationMode: nextReviewMode, localEditsOnly, autoAddComments, attachmentPreviewId: attachmentPreview?.id, requestId: crypto.randomUUID() };
   }
   function previewContext(reply = false) {
     try {
@@ -1372,9 +1485,9 @@ export function App() {
       setContextText(JSON.stringify(payload, null, 2)); setContextOpen(true);
     } catch (e) { setError(errorText(e)); }
   }
-  async function startSections() {
-    const captured = input(); if (!captured || reviewScope !== 'document' || aiBusy || effortBusy || attachmentBusy || attachmentPending || guidanceDirty) return;
-    try { reviewSections(captured.text); } catch (e) { setError(errorText(e)); return; }
+  async function startSections(resume?: SavedSectionReview) {
+    const captured = input(); if (!captured || (!resume && reviewScope !== 'document') || aiBusy || effortBusy || attachmentBusy || attachmentPending || guidanceDirty) return;
+    try { reviewSections(resume?.text ?? captured.text); } catch (e) { setError(errorText(e)); return; }
     const done = gate.current.begin('codex'); if (!done) return;
     setCodexTask('review'); setAiBusy(true); setReviewBusy(true); setCommentsHidden(false); setError(''); setReviewOpen(false); setSectionProgress(null); setReviewOutcome(null);
     const requestIds: string[] = [];
@@ -1388,11 +1501,16 @@ export function App() {
       return window.editor.requestReview({ ...request, attachmentPreviewId: references?.id });
     }, delivered: () => inbox.current!.refresh(), cancel: () => window.editor.cancelCodex(), changed: progress => { setSectionProgress(progress); if (progress.phase === 'failed' || progress.phase === 'stopped') outcome = progress.phase; } });
     sectionRun.current = runner;
-    try { await runner.run({ projectId: captured.projectId, text: captured.text, instructions, conversationMode: reviewMode, localEditsOnly, autoAddComments }); }
+    try {
+      const saved = resume?.resumeProblem ? await window.editor.freshSectionReview(captured.projectId, resume.id)
+        : resume ?? await window.editor.beginSectionReview(captured.projectId, { text: captured.text, instructions, conversationMode: nextReviewMode, localEditsOnly });
+      if (gate.current.closing || projectRef.current?.id !== captured.projectId) return;
+      await runner.run({ projectId: captured.projectId, text: saved.text, instructions: saved.instructions, conversationMode: saved.conversationMode, localEditsOnly: saved.localEditsOnly, autoAddComments, sectionRunId: saved.id }, saved.completed);
+    }
     catch (e) { setError(errorText(e) + ' Completed sections remain available.'); }
     finally { if (!gate.current.closing && projectRef.current?.id === captured.projectId && requestIds.length && outcome !== 'complete') setReviewOutcome({ projectId: captured.projectId, requestIds, outcome }); await refreshComparison(captured.projectId); setReviewMode('continue'); sectionRun.current = null; setAiBusy(false); setReviewBusy(false); done(); }
   }
-  async function requestReview() {
+  async function requestReview(reassess?: Comment) {
     const captured = input(), editor = view.current; if (!captured || !editor || aiBusy || effortBusy || attachmentBusy || attachmentPending) return;
     const done = gate.current.begin('codex'); if (!done) return;
     const epoch = codexCancelEpoch.current;
@@ -1400,16 +1518,24 @@ export function App() {
     setReviewOutcome(null);
     setCodexTask('review'); setAiBusy(true); setReviewBusy(true); setCommentsHidden(false); setError(''); setReviewOpen(false); setSectionProgress(null);
     try {
-      const request = reviewRequest();
+      const selected = editor.state.selection.main;
+      if (reassess && (selected.empty || !captured.text.slice(selected.from, selected.to).trim())) throw new Error('Select the rewritten passage in the source first.');
+      const request: ReviewRequest = reassess ? { projectId: captured.projectId, text: captured.text, from: selected.from, to: selected.to,
+        reassessCommentId: reassess.id, instructions: 'Review this passage again against the original concern.', conversationMode: 'continue', localEditsOnly: true, autoAddComments: true,
+        requestId: crypto.randomUUID(), attachmentPreviewId: attachmentPreview?.id } : reviewRequest();
       await flush();
       if (gate.current.closing || epoch !== codexCancelEpoch.current || projectRef.current?.id !== captured.projectId) return;
       setContextText(JSON.stringify(reviewContext(request, projectRef.current?.paperInstructions, attachmentPromptContext(attachmentPreview), projectRef.current?.editPreferences, input()?.review.comments), null, 2));
       requestId = request.requestId;
       const added = await window.editor.requestReview(request);
       outcome = 'complete';
-      if (!gate.current.closing) { setStatus(`Codex returned ${added.length} comments`); await inbox.current!.refresh(); }
+      if (!gate.current.closing) {
+        await inbox.current!.refresh();
+        if (reassess && view.current?.state.doc.toString() !== captured.text) setStatus('The draft changed during reassessment. Check the result against your current wording.');
+        else setStatus(reassess ? (added.length ? 'Passage reviewed again · new suggestion returned' : 'Passage reviewed again · no further edit suggested') : `Codex returned ${added.length} comments`);
+      }
     } catch (e) {
-      if (!gate.current.closing && epoch === codexCancelEpoch.current) setError(errorText(e) + ' Completed review results are kept in .modern-editor/documents/<document-id>/reviews.');
+      if (!gate.current.closing && epoch === codexCancelEpoch.current) { const message = errorText(e); setError(message + (/Reconnect review|Sign in for ME/.test(message) ? '' : ' Completed review results are kept in .modern-editor/documents/<document-id>/reviews.')); }
       outcome = epoch !== codexCancelEpoch.current ? 'stopped' : 'failed';
       setStatus(outcome === 'stopped' ? 'Codex review stopped' : 'Codex review failed');
     } finally { if (!gate.current.closing && projectRef.current?.id === captured.projectId && requestId && outcome !== 'complete') setReviewOutcome({ projectId: captured.projectId, requestIds: [requestId], outcome }); await refreshComparison(captured.projectId); setReviewMode('continue'); setAiBusy(false); setReviewBusy(false); done(); }
@@ -1517,7 +1643,12 @@ export function App() {
       target?.find();
     } else openFind();
   }
-  commandRef.current = command => { if (closeProjectOpen) return; if (command === 'help-chat') { setHelpChatOpen(value => !value); return; } if (command === 'settings') { setSettingsOpen(true); return; } if (command === 'help') { showHelp(); return; } if (settingsOpen || helpOpen || feedbackOpen) return; if (command === 'navigation-back') { navigationBack(); return; } if (command === 'outline') { if (project && docMode === 'latex') setOutlineOpen(true); return; } if (command === 'show-in-pdf') { if (project && !pdfReview && docMode === 'latex') showInPdf(); return; } if (command === 'focus-comments') { revealComments(true); return; } if (command === 'comments') { toggleComments(); return; } if (command === 'focus-source') { revealSource(true); return; } if (gate.current.locked || (compareOpen && ['undo', 'redo', 'find'].includes(command))) return; if (command === 'toolbar') setToolbarCollapsed(value => !value); if (command === 'close-project') void close(true); if (command === 'open') void open(); if (command === 'save') void save(); if (command === 'compile') void compile(); if (command === 'pdf') togglePdf(); if (command === 'find') findInFocusedPane(); if (command === 'undo' || command === 'redo') menuHistory(command === 'redo'); };
+  commandRef.current = command => { if (command === 'review-model-changed') { window.dispatchEvent(new Event(command)); return; } if (command === 'close-cancelled') { if (!cleanupActive.current) gate.current.cancelClose(); return; } if (closeProjectOpen || contextOpen) return; if (command === 'help-chat') { setHelpChatOpen(value => !value); return; } if (command === 'settings') { setSettingsOpen(true); return; } if (command === 'help') { showHelp(); return; } if (settingsOpen || helpOpen || feedbackOpen) {
+      if (command === 'undo' || command === 'redo') menuHistory(command === 'redo', true);
+      return;
+    }
+    if (command === 'navigation-back') { navigationBack(); return; } if (command === 'outline') { if (project && docMode === 'latex') setOutlineOpen(true); return; } if (command === 'show-in-pdf') { if (project && !pdfReview && docMode === 'latex') showInPdf(); return; } if (command === 'focus-comments') { revealComments(true); return; } if (command === 'comments') { toggleComments(); return; } if (command === 'focus-source') { revealSource(true); return; } if (gate.current.locked || (compareOpen && ['undo', 'redo', 'find'].includes(command))) return; if (command === 'toolbar') setToolbarCollapsed(value => !value); if (command === 'close-project') void close(true); if (command === 'open') void open(); if (command === 'save') void save(); if (command === 'compile') void compile(); if (command === 'pdf') togglePdf(); if (command === 'find') findInFocusedPane(); if (command === 'undo' || command === 'redo') menuHistory(command === 'redo'); };
+  const locateAction = <button disabled={busy || aiBusy || locked} onClick={() => void open(false, false, false, undefined, true)}>Locate paper…</button>;
   const freshness = !build ? 'No PDF compiled yet' : text !== pdfText ? 'PDF is older than the current source' : dependencyStale ? inputInspection === 'changed' ? 'PDF inputs have changed since compilation' : 'PDF inputs need verification' : build.engine !== engine ? 'PDF uses a different LaTeX engine' : dirty ? 'PDF matches the current unsaved source' : 'PDF matches the current source';
 
   const wordingControls = active && <WordingChoices comment={active} busy={busy || locked} quickBusy={discussionBusy || effortBusy || attachmentBusy || attachmentPending || (aiBusy && !sectionRun.current?.canDiscuss)} onQuick={() => void discuss('quick-alternative')} onChoose={id => { try { if (patch(active.id, selectWording(active, id), true)) { traceInteraction('use-wording', { projectId: projectRef.current?.id, commentId: active.id, outcome: 'complete' }); setStatus('Wording selected'); } } catch (e) { setError(errorText(e)); } }} />;
@@ -1528,14 +1659,15 @@ export function App() {
     { label: 'Save Proposed revision PDF…', id: reviewExports?.proposed },
     { label: 'Save Original PDF…', id: reviewExports?.original }
   ] : [{ label: 'Save displayed PDF…', id: representation === 'changes' ? changesExport?.id : displayedBuild.current?.success ? displayedBuild.current.id : undefined }];
-  const reviewInspector = active && <article className="comment-card"><h1>{active.title}</h1><p className="explanation">{active.explanation}</p>{active.decision === 'dismissed' && active.rejectionReason && <p className="author-rejection-reason">Your reason: {active.rejectionReason} <button className="text-button" onClick={() => setRejectionTarget(active.id)}>Edit</button></p>}
-            {active.replacement !== null && needsAnchorRepair(active) && <div className="stale-notice"><p>{anchorRepairReport && anchorRepairReport.projectId === project?.id && anchorRepairReport.text === text && anchorRepairReport.unresolved.find(c => c.id === active.id)?.reason || 'This suggestion needs its passage confirmed before Accept.'}</p><div className="anchor-repair-actions"><button onClick={() => void repairAnchors()} disabled={busy || anchorRepairBusy || locked} title="Repair affected comment anchors together using Sol · High effort · Fast, including during a review. Wording stays unchanged. Undo restores the anchors.">{anchorRepairBusy ? 'Repairing anchors…' : 'Repair anchors'}</button><button onClick={confirmPassage} disabled={busy || locked} title="Select the exact original words in the source, then attach this comment to that selection.">Attach to selected text</button></div></div>}
+  const reviewInspector = active && <article className="comment-card"><h1>{active.title}</h1><p className="explanation">{active.explanation}</p>{showHistory && ['dismissed', 'resolved'].includes(active.decision) && <button className="text-button" disabled={busy || locked} onClick={() => returnToPending(active)}>Return to pending</button>}{active.decision === 'dismissed' && active.rejectionReason && <p className="author-rejection-reason">Your reason: {active.rejectionReason} <button className="text-button" onClick={() => setRejectionTarget(active.id)}>Edit</button></p>}
+            {active.reassessedAt && <p className="subtle">Earlier comment · passage reviewed again on {new Date(active.reassessedAt).toLocaleDateString()}.</p>}
+            {needsAnchorRepair(active) && <div className="stale-notice"><p>{anchorRepairReport && anchorRepairReport.projectId === project?.id && anchorRepairReport.text === text && anchorRepairReport.unresolved.find(c => c.id === active.id)?.reason || 'Select the rewritten passage to review it again, or confirm where the existing suggestion belongs.'}</p><div className="anchor-repair-actions"><button onClick={() => void requestReview(active)} disabled={!reviewSelection || busy || aiBusy || locked || effortBusy || attachmentBusy || attachmentPending} title="Select the rewritten sentence in the source. Codex will reassess the earlier concern against that wording.">Review this passage again</button><button onClick={() => void repairAnchors()} disabled={busy || anchorRepairBusy || locked} title="Repair affected comment anchors together using Sol · High effort · Fast, including during a review. Wording stays unchanged. Undo restores the anchors.">{anchorRepairBusy ? 'Repairing anchors…' : 'Repair anchors'}</button><button onClick={confirmPassage} disabled={busy || locked} title="Select the exact original words in the source, then attach this comment to that selection.">Attach to selected text</button></div></div>}
             {active.replacement === null && (active.validity !== 'current' || active.questionOriginal !== undefined ? <QuestionPassage text={text} comment={active} disabled={busy} onLink={linkQuestion} /> : active.original ? <div className="original-passage"><ReadableArea label="original" resetKey={active.id}><pre aria-label="Quoted passage" tabIndex={0}>{active.original}</pre></ReadableArea></div> : null)}
 
             {active.replacement !== null && <ProposalPreview key={active.id} text={text} comment={active} open={changesOpen} onOpenChange={setChangesOpen} onEdit={value => patch(active.id, { draft: value })} onUseOriginal={() => { if (patch(active.id, { draft: active.original }, true)) { setStatus('Original copied into proposal'); requestAnimationFrame(() => document.getElementById('replacement')?.focus()); } }} >{wordingControls}</ProposalPreview>}
             {active.replacement === null && wordingControls}
             {notesOpen && <div className="discussion"><h2>Discuss this comment</h2><div className="discussion-shortcuts" role="group" aria-label="Discussion shortcuts">{([
-              ['quick', 'Quick explanation', 'Sol · Low effort · nearby passage only, without reference tools. Explains your question or this suggestion without returning an edit.'],
+              ['quick', 'Quick explanation', 'Sol · Low effort · the nearby passage and this discussion. Explains your question or this suggestion.'],
               ['alternatives', 'Three alternatives', 'Sol · Medium effort. Propose up to three distinct wordings; choose Use this wording to update only the proposal.'],
               ['reconsider', 'Think again', 'Reconsider with the paper’s model at High effort or your higher selected effort, including enabled references. This may take longer.']
             ] as const).map(([action, label, title]) => <button key={action} title={title} disabled={discussionBusy || effortBusy || attachmentBusy || attachmentPending || (aiBusy && !sectionRun.current?.canDiscuss)} onClick={() => void discuss(action)}>{label}</button>)}</div>{active.messages.map((m, i) => <DiscussionMessage key={i} message={m} comment={active} onUse={proposal => {
@@ -1559,6 +1691,7 @@ export function App() {
     onSession={() => selectComparison(id => window.editor.pinBaseline({ projectId: id, name: 'When opened', text: sessionText }))}
     onChoose={() => keepComparison()} onKeep={keepComparison} onSavedVersion={compareSavedVersion} />;
   const comparisonBaselineControl = !preview && comparisonPickerControl;
+  const incomingGuidance = project?.unconfirmedInstructions && <details><summary>Instructions from this folder</summary><p className="review-history-prose">{project.unconfirmedInstructions}</p><button disabled={aiBusy} onClick={() => void saveInstructions(project.unconfirmedInstructions)}>Use these instructions</button></details>;
   const reviewBlocked = busy || aiBusy || locked || comparisonBusy || effortBusy || reviewControlBusy || !reviewControlsReady || folderAccessBusy || !referenceState.projectFolder || attachmentBusy || attachmentPending || guidanceDirty || !text.trim();
   const reviewTooLong = !reviewChanges && (reviewScope === 'selection' && reviewSelection ? reviewSelection.to - reviewSelection.from : text.length) > 120000;
   const sectionReviewProblem = useMemo(() => {
@@ -1570,8 +1703,8 @@ export function App() {
     <header className={`app-header unified-toolbar ${toolbarCollapsed ? 'collapsed' : ''}`}>
       {project && <button className="text-button navigation-back" aria-label="Back to previous position" title="Back to previous position · Command+Option+Left (Ctrl+Alt+Left)" disabled={!canGoBack} onClick={navigationBack}>←</button>}
       <div className="brand-mark" title="Modern Editor">M</div><div className="file-name" title={project?.path}><button className="recent-projects-trigger" aria-label="Recent projects" title="Continue another project" onClick={() => setRecentProjectsOpen(true)}><strong>{project ? (displayName ? `${displayName} · ${project.name}` : project.name) : 'Modern Editor'}</strong> ▾</button>{project && <span className={dirty ? 'unsaved' : 'saved'}>{dirty ? 'Unsaved' : ''}</span>}</div>
-      {!toolbarCollapsed && <div className="toolbar-actions">{project && !classic && <><button onClick={() => doHistory()} disabled={!canUndo || compareOpen}>Undo</button><button onClick={() => void save()}>Save</button><button onClick={toggleReview} disabled={aiBusy || busy || effortBusy || compareOpen} aria-label="Review with Codex">Review</button>{docMode === 'latex' ? <button title="Compile current draft · Command+T or Command+B" aria-keyshortcuts="Meta+T Meta+B Control+T Control+B" onClick={() => void compile()} disabled={busy}>{busy ? 'Working…' : 'Compile'}</button> : completeDocument ? <button onClick={switchToPdf}>Switch to PDF</button> : <button onClick={() => void addPreambleAndCompile()} disabled={busy || aiBusy || effortBusy || !text.trim()} title="Ask Codex for a wrapper, check it once, then add it as one undoable edit">Add preamble…</button>}<ActionMenu label="View ▾" menuLabel="Workspace view"><div><button onClick={() => setOutlineOpen(true)} disabled={docMode !== 'latex'}>Outline…</button><button onClick={navigationBack} disabled={!canGoBack}>Back to previous position</button><button disabled={!completeDocument || busy || aiBusy} aria-pressed={pdfReview} onClick={() => pdfReview ? setPdfReview(false) : startPdfReview()}>PDF mode</button>{project && <button className="classic-toggle" aria-pressed={classic} onClick={() => { captureWorkspace(); stopPendingPdfNavigation(); setCompareOpen(false); setPdfReview(false); setClassic(v => !v); }}>{classic ? 'Workspace view' : 'Classic view'}</button>}{([['auto', 'Automatic'], ['source-comments', 'Source + comments'], ['pdf-comments', 'PDF + comments'], ['three', 'Three panes'], ['writing', 'Source + PDF · writing'], ['stacked', 'PDF below · stacked']] as const).map(([mode, label]) => <button key={mode} aria-pressed={mode === 'writing' ? commentsHidden : layout === mode && !commentsHidden} onClick={() => changeLayout(mode)}>{docMode === 'text' ? label.replaceAll('PDF', 'Text diff') : label}</button>)}<button onClick={() => setPaneSizes([.28, .33, .39])}>Reset pane widths</button></div></ActionMenu></>}
-        <ActionMenu><div><strong>Paper</strong>{project && <button onClick={() => setFilesOpen(true)}>Files &amp; history…</button>}{project && <button onClick={() => void close(true)}>Close project</button>}<button onClick={() => setRecentProjectsOpen(true)} disabled={busy || aiBusy}>Recent projects…</button><button onClick={() => void open()} disabled={busy || aiBusy}>Open paper…</button><button onClick={() => void open(false, false, true)} disabled={busy || aiBusy}>New draft</button><button onClick={() => void open(true)} disabled={busy || aiBusy}>New sample</button><button onClick={() => void inspectRecovery()}>Recover source…</button>{project && <><button onClick={() => void exportSource()}>Export source…</button>{project.name.toLowerCase().endsWith('.txt') && completeDocument && <button onClick={() => void exportSource(false, 'tex')}>Export LaTeX copy…</button>}<button onClick={() => void importReview()} disabled={busy || aiBusy}>Import JSON…</button></>}</div>
+      {!toolbarCollapsed && <div className="toolbar-actions">{project && !classic && <><button onClick={() => doHistory()} disabled={!canUndo || compareOpen}>Undo</button><button onClick={() => void save()}>Save</button><button aria-haspopup="dialog" aria-expanded={reviewOpen} aria-controls={reviewOpen ? 'review-request' : undefined} onClick={e => toggleReview(e.currentTarget)} disabled={aiBusy || busy || effortBusy || compareOpen} aria-label="Review with Codex">Review</button>{docMode === 'latex' ? <button title="Compile current draft · Command+T or Command+B" aria-keyshortcuts="Meta+T Meta+B Control+T Control+B" onClick={() => void compile()} disabled={busy}>{busy ? 'Working…' : 'Compile'}</button> : completeDocument ? <button onClick={switchToPdf}>Switch to PDF</button> : <button onClick={() => void addPreambleAndCompile()} disabled={busy || aiBusy || effortBusy || !text.trim()} title="Ask Codex for a wrapper, check it once, then add it as one undoable edit">Add preamble…</button>}<ActionMenu label="View ▾" menuLabel="Workspace view"><div><button onClick={() => setOutlineOpen(true)} disabled={docMode !== 'latex'}>Outline…</button><button onClick={navigationBack} disabled={!canGoBack}>Back to previous position</button><button disabled={!completeDocument || busy || aiBusy} aria-pressed={pdfReview} onClick={() => pdfReview ? setPdfReview(false) : startPdfReview()}>PDF mode</button>{project && <button className="classic-toggle" aria-pressed={classic} onClick={() => { captureWorkspace(); stopPendingPdfNavigation(); setCompareOpen(false); setPdfReview(false); setClassic(v => !v); }}>{classic ? 'Workspace view' : 'Classic view'}</button>}{([['auto', 'Automatic'], ['source-comments', 'Source + comments'], ['pdf-comments', 'PDF + comments'], ['three', 'Three panes'], ['writing', 'Source + PDF · writing'], ['stacked', 'PDF below · stacked']] as const).map(([mode, label]) => <button key={mode} aria-pressed={mode === 'writing' ? commentsHidden : layout === mode && !commentsHidden} onClick={() => changeLayout(mode)}>{docMode === 'text' ? label.replaceAll('PDF', 'Text diff') : label}</button>)}<button onClick={() => setPaneSizes([.28, .33, .39])}>Reset pane widths</button></div></ActionMenu></>}
+        <ActionMenu><div><strong>Paper</strong><button onClick={() => void window.editor.newPaperWindow().catch(e => setError(errorText(e)))}>New paper window</button>{project && <button onClick={() => setFilesOpen(true)}>Files &amp; history…</button>}{project && <button onClick={() => void close(true)}>Close project</button>}<button onClick={() => setRecentProjectsOpen(true)} disabled={busy || aiBusy}>Recent projects…</button><button onClick={() => void open()} disabled={busy || aiBusy}>Open paper…</button><button onClick={() => void open(false, false, true)} disabled={busy || aiBusy}>New draft</button><button onClick={() => void open(true)} disabled={busy || aiBusy}>New sample</button><button onClick={() => void inspectRecovery()}>Recover source…</button>{project && <><button onClick={() => void exportSource()}>Export source…</button>{project.name.toLowerCase().endsWith('.txt') && completeDocument && <button onClick={() => void exportSource(false, 'tex')}>Export LaTeX copy…</button>}<button onClick={() => void importReview()} disabled={busy || aiBusy}>Import JSON…</button></>}</div>
           {project && <><div><strong>Writing</strong><button disabled={aiBusy || busy} onClick={() => { setFeedbackContextId(undefined); setFeedbackOpen(true); }}>Import outside feedback…</button><button onClick={() => showAttachments()}>Context and reference files…</button><button onClick={() => setGuidanceOpen(true)}>Paper instructions…</button><button onClick={() => setSourcesOpen(true)}>Sources used…</button><button onClick={addAuthorComment} disabled={compareOpen}>Add comment to selection</button><button onClick={openFind} disabled={compareOpen}>Find…</button><button onClick={toggleComparison}>Compare versions…</button><button onClick={() => showWaitingResults()}>Waiting Codex results…</button><button disabled={!contextText} onClick={() => setContextOpen(true)}>Latest Codex context…</button><ReviewModelButton disabled={busy || aiBusy || locked || effortBusy} onClick={() => { setSettingsSection('model'); setSettingsOpen(true); }} /><PaperEffortControl value={effort} disabled={aiBusy || busy || effortBusy} onChange={next => void changeEffort(next)} /><label className="fast-mode-control"><span><input type="checkbox" aria-label="Fast mode" checked={fastMode} disabled={aiBusy || busy || effortBusy} onChange={e => void changeFastMode(e.target.checked)} /> Fast mode</span><InfoHint label="fast speed">Faster responses may use more account allowance. This paper’s speed setting is separate from model and reasoning effort.</InfoHint></label></div>
           <div><strong>Compile &amp; layout</strong>{docMode === 'latex' && <label>LaTeX engine<select aria-label="LaTeX engine" value={engine} disabled={busy} onChange={e => void changeEngine(e.target.value as Engine)}><option value="pdflatex">pdfLaTeX</option><option value="lualatex">LuaLaTeX</option><option value="xelatex">XeLaTeX</option></select></label>}<button onClick={() => void addPreambleAndCompile()} disabled={busy || aiBusy || effortBusy || compareOpen || !text.trim() || completeDocument}>Add preamble…</button><button disabled={busy} title="Remove older cached PDFs. Other papers may need compiling again when reopened; source and saved reading positions are kept." onClick={() => void clearBuilds()}>Clear older builds</button><label><span><input type="checkbox" aria-label="Show comments" checked={!commentsHidden} onChange={toggleComments} /> Show comments</span></label><label>Paper display name<input aria-label="Paper display name" maxLength={80} value={displayName} placeholder={project.name} onChange={e => setDisplayName(e.target.value)} /></label><button onClick={() => setToolbarCollapsed(true)}>Hide toolbar</button></div></>}
           <div><strong>Help &amp; setup</strong>{classic && <button onClick={() => { captureWorkspace(); stopPendingPdfNavigation(); setCompareOpen(false); setClassic(false); }}>Workspace view</button>}<button onClick={() => setSettingsOpen(true)}>Settings and Check setup…</button><button onClick={() => setUsageOpen(true)}>Usage &amp; speed…</button><button onClick={() => showHelp()}>Help and shortcuts…</button></div>
@@ -1581,12 +1714,12 @@ export function App() {
       <button className="toolbar-toggle" aria-label={toolbarCollapsed ? 'Show toolbar' : 'Hide toolbar'} title="Show/hide toolbar · ⌘⇧M" onClick={() => setToolbarCollapsed(v => !v)}>{toolbarCollapsed ? 'Show controls ▾' : '⌃'}</button>
     </header>
     {recovery && <section className="source-recovery" aria-label="Source recovery export"><div className="recovery-heading"><strong>Recover source · {recovery.name}</strong><button className="icon" aria-label="Close source recovery" onClick={() => setRecovery(null)}>×</button></div><p>Inspect a source version and export it to a new file. The paper, review JSON and recovery records are preserved. Versions may conflict; no version is chosen as the newest automatically.</p>{recovery.notices.map((item, i) => <p key={i} className="error">{item}</p>)}{recovery.choices.length ? <><label>Source version <select aria-label="Recovery source version" value={recoveryChoice} onChange={e => setRecoveryChoice(Number(e.target.value))}>{recovery.choices.map((choice, i) => <option value={i} key={i}>{choice.label}</option>)}</select></label><textarea readOnly aria-label="Recovered source preview" value={recovery.choices[recoveryChoice]?.text ?? ''} /><button onClick={() => void exportSource(true)}>Export selected source…</button></> : <p>No readable source versions were found. Existing files were preserved.</p>}</section>}
-    {!project ? <section className="welcome"><div className="eyebrow">WRITE. REVIEW. COMPILE.</div><h1>Your source, with a second pair of eyes.</h1><p>Write and review LaTeX or plain text, inspect suggestions, and compare changes beside your draft.</p><div className="welcome-actions"><button onClick={() => setRecentProjectsOpen(true)}>Continue a project…</button><button className="primary" onClick={() => void open()}>Open a LaTeX or text file</button><button onClick={() => void open(false, false, true)}>New blank draft</button><button onClick={() => void open(true)}>Try the working sample</button></div><p className="muted">Your draft and saved comments are stored locally. When you request AI assistance, the relevant text, context and instructions are sent to Codex.</p><p className="muted">By {editorAuthor}. {predecessorCredit}</p>{error && <p role="alert" className="error">{error}</p>}{notice && <p role="status">{notice}</p>}</section> : <>
+    {!project ? <section className="welcome"><div className="eyebrow">WRITE. REVIEW. COMPILE.</div><h1>Your source, with a second pair of eyes.</h1><p>Write and review LaTeX or plain text, inspect suggestions, and compare changes beside your draft.</p><div className="welcome-actions"><button onClick={() => setRecentProjectsOpen(true)}>Continue a project…</button><button className="primary" onClick={() => void open()}>Open a LaTeX or text file</button><button onClick={() => void open(false, false, true)}>New blank draft</button><button onClick={() => void open(true)}>Try the working sample</button></div><p className="muted">Your draft and saved comments are stored locally. When you request AI assistance, the relevant text, context and instructions are sent to Codex.</p><p className="muted">By {editorAuthor}. {predecessorCredit}</p>{error && <p role="alert" className="error">{error} {error.includes('Locate paper…') && locateAction}</p>}{notice && <p role="status">{notice}</p>}</section> : <>
 
-      {reviewOpen && <section className="review-request" aria-label="Request Codex review">
-        <div className="request-heading"><strong>Review</strong><button className="icon" aria-label="Close review request" onClick={() => setReviewOpen(false)}>×</button></div>
+      {reviewOpen && <section id="review-request" className="review-request" role="dialog" aria-label="Request Codex review">
+        <div className="request-heading"><strong>Review</strong><button className="icon" aria-label="Close review request" onClick={closeReviewForm}>×</button></div>
         <div className="review-request-body">
-          <div className="review-presets"><label>Review type<select aria-label="Review template" value={reviewPresets.find(p => p.instructions === instructions)?.id ?? 'custom'} title="Choose a template to replace the instructions below" onChange={e => { const preset = reviewPresets.find(p => p.id === e.target.value); if (preset) setInstructions(preset.instructions); }}>
+          <div className="review-presets"><label>Review type<select ref={reviewType} aria-label="Review template" value={reviewPresets.find(p => p.instructions === instructions)?.id ?? 'custom'} title="Choose a template to replace the instructions below" onChange={e => { const preset = reviewPresets.find(p => p.id === e.target.value); if (preset) setInstructions(preset.instructions); }}>
             {reviewPresets.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}<option value="custom" disabled>Custom instructions</option>
           </select></label></div>
           <label className="review-instructions">Instructions<textarea aria-label="Instructions for this review" rows={3} maxLength={10000} value={instructions} onChange={e => setInstructions(e.target.value)} /></label>
@@ -1596,22 +1729,25 @@ export function App() {
               {(reviewSelection || reviewScope === 'selection') && <option value="selection">{reviewSelection ? `Selected text · ${text.slice(reviewSelection.from, reviewSelection.to).trim().split(/\s+/).filter(Boolean).length} words` : 'Selected text · select a passage'}</option>}
               <option value="changes">Changes since…</option>
             </select></label>
-            <ReviewControls effort={effort} fast={fastMode} disabled={busy || aiBusy || chatBusy || anchorRepairBusy || locked || effortBusy} onEffort={next => void changeEffort(next)} onFast={next => void changeFastMode(next)} onBusy={setReviewControlBusy} onReady={setReviewControlsReady} settings={() => { setSettingsSection('model'); setSettingsOpen(true); }} />
+            <ReviewControls projectId={project.id} paperModel={project.reviewModel} onModel={reviewModel => {
+              if (projectRef.current?.id === project.id) { const next = { ...projectRef.current, reviewModel }; projectRef.current = next; setProject(next); }
+            }} effort={effort} fast={fastMode} disabled={busy || aiBusy || chatBusy || anchorRepairBusy || locked || effortBusy} onEffort={next => void changeEffort(next)} onFast={next => void changeFastMode(next)} onBusy={setReviewControlBusy} onReady={setReviewControlsReady} settings={() => { setSettingsSection('model'); setSettingsOpen(true); }} />
           </div>
           {reviewChanges && <div className="review-baseline">Compare with {comparisonPickerControl}<InfoHint label="review changes">Checks revisions since this version, including deletions. Codex can read the rest of the current draft for understanding.</InfoHint></div>}
-          <ProjectFolderControl compact folder={referenceState.projectFolder} disabled={busy || aiBusy || chatBusy || locked || folderAccessBusy} onChange={next => void changeFolderAccess(next)} />
+          <ProjectFolderControl compact enabledReferences={referenceState.roots.filter(root => root.enabled).length} folder={referenceState.projectFolder} disabled={busy || aiBusy || chatBusy || locked || folderAccessBusy} onChange={next => void changeFolderAccess(next)} />
           {(!localEditsOnly || !autoAddComments || reviewMode === 'fresh') && <p className="review-choice-summary" aria-label="Changed review options">{[!localEditsOnly && 'Larger rewrites allowed', !autoAddComments && 'Suggestions held for later', reviewMode === 'fresh' && 'Fresh conversation'].filter(Boolean).join(' · ')}</p>}
           <div id="review-more-options" className="review-more-options" hidden={!reviewOptionsOpen}>
             <div className="review-options">
               <div><label><input disabled={aiBusy} type="checkbox" checked={localEditsOnly} onChange={e => setLocalEditsOnly(e.target.checked)} />Keep edits small</label><InfoHint label="small edits">One small, independent edit per suggestion. Broader concerns become discussion comments. Turn off to allow larger rewrites.</InfoHint></div>
               <div><label><input disabled={aiBusy} type="checkbox" checked={autoAddComments} onChange={e => setAutoAddComments(e.target.checked)} />Show suggestions while reviewing</label><InfoHint label="suggestion delivery">Adds saved comments while Codex keeps working. Edits apply only when you accept them. When off, comments wait in Waiting Codex results.</InfoHint></div>
             </div>
-            <details className="request-guidance"><summary>Saved instructions for this paper{guidanceDirty ? ' · unsaved' : ''}</summary><div className="request-guidance-heading"><span>Notation and style preferences</span><InfoHint label="paper instructions">Remembered for reviews and discussions, including fresh conversations. Current saved wording overrides older conversation instructions. Saving alone sends nothing to Codex.</InfoHint></div><textarea aria-label="Paper instructions" maxLength={10000} value={paperInstructions} onChange={e => setPaperInstructions(e.target.value)} /><button disabled={aiBusy || !guidanceDirty} onClick={() => void saveInstructions()}>Save paper instructions</button></details>
-            <ReviewConversationControl key={project.id} projectId={project.id} onActiveChange={setReviewHasConversation} onReuse={setInstructions} comments={comments} onWaiting={showWaitingResults} disabled={busy || aiBusy || locked} />
+            <details className="request-guidance"><summary>Saved instructions for this paper{guidanceDirty ? ' · unsaved' : ''}</summary><div className="request-guidance-heading"><span>Notation and style preferences</span><InfoHint label="paper instructions">Remembered for reviews and discussions, including fresh conversations. Current saved wording overrides older conversation instructions. Saving alone sends nothing to Codex.</InfoHint></div>{incomingGuidance}<textarea aria-label="Paper instructions" maxLength={10000} value={paperInstructions} onChange={e => setPaperInstructions(e.target.value)} /><button disabled={aiBusy || !guidanceDirty} onClick={() => void saveInstructions()}>Save paper instructions</button></details>
+            <ReviewConversationControl key={project.id + reviewConnectionVersion} projectId={project.id} onActiveChange={setReviewHasConversation} onRecoveryChange={setReviewNeedsReconnect} onUnavailableChange={setReviewHistoryUnavailable} onReuse={setInstructions} comments={comments} onWaiting={showWaitingResults} disabled={busy || aiBusy || locked} />
             <div className="review-inspect-actions"><button className="text-button" aria-label="Inspect request" onClick={() => previewContext()}>Inspect request</button><button className="text-button" onClick={() => showHelp('Generate comment JSON')}>Comment JSON format &amp; prompt</button></div>
           </div>
           {reviewScope === 'selection' && !reviewSelection && <p className="review-scope-notice" role="status">Select a passage or choose Whole document.</p>}
           {reviewTooLong && <p className="review-scope-notice" role="status">{reviewScope === 'document' ? sectionReviewProblem || 'This document is too long for one review. Review it section by section, or select a shorter passage.' : 'This selection is too long for one review. Select a shorter passage.'}</p>}
+          {savedSections && <div className="request-unsaved"><span>{savedSections.completed} of {savedSections.total} sections reviewed · {savedSections.text === text ? 'Current draft' : 'Earlier saved draft'} from {new Date(savedSections.startedAt).toLocaleString()}. {savedSections.resumeProblem ? savedSections.resumeProblem + ' A fresh review starts the first unfinished section in a new conversation, using the saved draft and instructions.' : 'Resumes the original review conversation with its saved draft and instructions.'}</span><button disabled={aiBusy || busy || locked || effortBusy || attachmentBusy || attachmentPending || guidanceDirty || !reviewControlsReady} onClick={() => void startSections(savedSections)}>{savedSections.resumeProblem ? 'Start fresh review of saved draft' : 'Resume sections on saved draft'}</button></div>}
           {guidanceDirty && <div className="request-unsaved"><span>Save changed paper guidance before starting.</span><button disabled={aiBusy} onClick={() => void saveInstructions()}>Save paper guidance</button></div>}
         </div>
         <div className="request-actions">
@@ -1620,9 +1756,12 @@ export function App() {
             { label: 'Import comment JSON…', title: 'Load prepared comments without calling Codex. Edits apply only when accepted.', disabled: busy || aiBusy || locked, action: () => void importReview() }
           ]} />
           <button className="text-button review-more-trigger" aria-expanded={reviewOptionsOpen} aria-controls="review-more-options" onClick={() => setReviewOptionsOpen(open => !open)}>{reviewOptionsOpen ? 'Fewer options' : 'More options'}</button>
+          {reviewNeedsReconnect && reviewMode !== 'fresh' && <p className="review-choice-summary">Reconnect to continue with saved review history. This does not start a review.</p>}
+          {reviewHistoryUnavailable && <p className="review-choice-summary" role="status">ME could not read the saved conversation. Start a fresh review to continue. The earlier history is preserved.</p>}
           <div className="review-start">
             {reviewTooLong && reviewScope === 'document' && !sectionReviewProblem && <button disabled={reviewBlocked} onClick={() => void startSections()}>Review section by section</button>}
-            <SplitButton label={reviewMode === 'fresh' ? 'Start fresh review' : reviewHasConversation ? 'Continue review' : 'Start review'} menuLabel="Other review actions" disabled={reviewBlocked || reviewTooLong || (reviewScope === 'selection' && !reviewSelection)} onClick={() => void requestReview()} actions={[
+            <SplitButton label={reviewNeedsReconnect && nextReviewMode !== 'fresh' ? 'Reconnect review' : nextReviewMode === 'fresh' ? 'Start fresh review' : reviewHasConversation ? 'Continue review' : 'Start review'} menuLabel="Other review actions" disabled={reviewNeedsReconnect && nextReviewMode !== 'fresh' ? busy || aiBusy || locked : reviewBlocked || reviewTooLong || (reviewScope === 'selection' && !reviewSelection)} onClick={() => void (reviewNeedsReconnect && nextReviewMode !== 'fresh' ? reconnectReview() : requestReview())} actions={[
+              ...(reviewHasConversation ? [{ label: 'Reconnect review', title: 'Start a new Codex session using this paper’s saved review history. Keeps comments and decisions; does not send a request.', disabled: busy || aiBusy || locked, action: () => void reconnectReview() }] : []),
               ...(reviewHasConversation ? [{ label: reviewMode === 'fresh' ? 'Use current conversation' : 'Use a fresh conversation', title: 'Choose the conversation for the next review. Earlier history and saved instructions are kept.', disabled: reviewBlocked, action: () => setReviewMode(reviewMode === 'fresh' ? 'continue' : 'fresh') }] : []),
               ...(reviewScope === 'document' ? [{ label: 'Review section by section', title: sectionReviewProblem || 'Review a fixed draft one section at a time. Pause and Stop remain available.', disabled: reviewBlocked || !!sectionReviewProblem, action: () => void startSections() }] : [])
             ]} />
@@ -1639,7 +1778,7 @@ export function App() {
         <p>For {project.name}. Saved guidance accompanies reviews, section reviews, comment discussions, outside-feedback conversion and paper chat. Editor-only help stays separate.</p>
         <label><input type="checkbox" disabled={aiBusy} checked={localEditsOnly} onChange={e => setLocalEditsOnly(e.target.checked)} /> Smallest local edits only</label>
         <label><input type="checkbox" disabled={aiBusy} checked={preserveVoice} onChange={e => setPreserveVoice(e.target.checked)} /> Keep changes minimal and preserve my voice</label>
-        <label>Standing instructions<textarea aria-label="Standing paper instructions" maxLength={10000} value={paperInstructions} onChange={e => setPaperInstructions(e.target.value)} placeholder="Notation, assumptions, things not to change…" /></label>
+        {incomingGuidance}<label>Standing instructions<textarea aria-label="Standing paper instructions" maxLength={10000} value={paperInstructions} onChange={e => setPaperInstructions(e.target.value)} placeholder="Notation, assumptions, things not to change…" /></label>
         <details><summary>Inspect effective guidance</summary><pre>{JSON.stringify(paperGuidance(paperInstructions, { localEditsOnly, preserveVoice }), null, 2)}</pre></details>
         <button className="primary" disabled={aiBusy || !guidanceDirty} onClick={() => void saveInstructions()}>Save paper guidance</button><button onClick={() => { setPaperInstructions(savedInstructions); setLocalEditsOnly(savedPreferences.localEditsOnly); setPreserveVoice(savedPreferences.preserveVoice); }}>Discard unsaved guidance</button>
         <p>{guidanceDirty ? 'Unsaved guidance. Save before requesting a review; existing requests keep their captured instructions.' : 'Saved locally. Saving alone sends nothing to Codex.'}</p>
@@ -1647,20 +1786,20 @@ export function App() {
       <div className="references-drawer" hidden={!attachmentsOpen}><div className="recovery-heading"><strong>Local references</strong><div><button onClick={closeAttachments}>{attachmentReturnReview.current ? 'Back to review' : 'Done'}</button><button aria-label="Close local references" onClick={closeAttachments}>×</button></div></div><ReferencePanel key={`references-${project.id}`} pasteRequest={pasteRequest} state={referenceState} projectId={project.id} disabled={busy || aiBusy || chatBusy || locked || folderAccessBusy} onState={setReferenceState} showSources={() => setSourcesOpen(true)} convert={id => { setAttachmentsOpen(false); setFeedbackContextId(id); setFeedbackOpen(true); }} /><ProjectFolderControl folder={referenceState.projectFolder} disabled={busy || aiBusy || chatBusy || locked || folderAccessBusy} onChange={next => void changeFolderAccess(next)} /><details className="reference-excerpts"><summary>Choose exact excerpts (optional)</summary><AttachmentPanel key={project.id} api={{ inventory: () => window.editor.attachmentInventory(project.id), chooseFiles: () => window.editor.chooseAttachments(project.id, false), chooseFolder: () => window.editor.chooseAttachments(project.id, true), preview: selections => window.editor.previewAttachments(project.id, selections), remove: id => window.editor.removeAttachment(project.id, id), clear: () => window.editor.clearAttachments(project.id) }} preview={attachmentPreview} onPreview={setAttachmentPreview} disabled={aiBusy || locked} onBusyChange={setAttachmentBusy} onPendingChange={setAttachmentPending} /></details></div>
       {sourcesOpen && <SourcesUsedPanel projectId={project.id} close={() => setSourcesOpen(false)} />}
       {attachmentPending && !attachmentsOpen && <button className="waiting-alert" onClick={() => showAttachments()}>Selected references need a preview before asking Codex</button>}
-      {contextOpen && <section className="context-preview" aria-label="Codex context preview"><div className="recovery-heading"><strong>Codex context</strong><button className="icon" aria-label="Close Codex context" onClick={() => setContextOpen(false)}>×</button></div><p>This shows the request and available context, not the resumed conversation. Codex reads the current draft, saved instructions and relevant history through the listed tools. Review history keeps past requests; Sources used records file reads. Previewing sends nothing. Starting a request sends it, and any text Codex reads, to the configured service.</p><pre tabIndex={0}>{contextText || 'Preview a review or discussion to see its context.'}</pre></section>}
+      {contextOpen && <div className="workspace-panel-backdrop"><section ref={contextDialog} className="context-preview" role="dialog" aria-modal="true" aria-label="Codex context preview" tabIndex={-1}><div className="recovery-heading"><strong>Codex context</strong><button className="icon" aria-label="Close Codex context" onClick={() => setContextOpen(false)}>×</button></div><p>This shows the request and available context, not the resumed conversation. Codex reads the current draft, saved instructions and relevant history through the listed tools. Review history keeps past requests; Sources used records file reads. Previewing sends nothing. Starting a request sends it, and any text Codex reads, to the configured service.</p><pre tabIndex={0}>{contextText || 'Preview a review or discussion to see its context.'}</pre></section></div>}
       {sectionProgress && (!reviewBusy || commentsHidden || compareOpen) && <div className="section-progress" role="status"><span>{sectionProgress.phase === 'complete' ? 'Section review complete' : `Section review · ${sectionProgress.phase.replaceAll('_', ' ')}`} · {sectionProgress.completed}/{sectionProgress.total} completed · {sectionProgress.label}</span>{sectionRun.current ? <>{['paused', 'pausing', 'discussion_queued', 'discussing'].includes(sectionProgress.phase) ? <button disabled={discussionBusy} title="Continue the remaining sections of the original review snapshot" onClick={() => sectionRun.current?.resume()}>Resume sections</button> : <button disabled={sectionProgress.phase === 'stopping'} onClick={() => sectionRun.current?.pause()}>Pause after section</button>}<button disabled={sectionProgress.phase === 'stopping'} onClick={() => void sectionRun.current?.stop().catch(e => setError(errorText(e)))}>Stop review</button></> : <button className="icon" aria-label="Dismiss section progress" onClick={() => setSectionProgress(null)}>×</button>}</div>}
       {reviewBusy && !sectionProgress && (commentsHidden || compareOpen) && <div className="section-progress" role="status"><span>Codex is preparing comments…</span><button onClick={() => { setCompareOpen(false); revealComments(true); }}>Show comments</button><button onClick={stopReview}>Stop review</button></div>}
       {inboxOpen && <WaitingResults scope={!!waitingScope} onShowAll={() => setWaitingScope(null)} items={waitingScope ? waiting.filter(item => item.kind === 'review' && waitingScope.includes(item.originRequestId ?? item.id)) : waiting} notices={waitingNotices} busy={inboxBusy} onAddAll={() => void inbox.current!.addAllComments(waitingScope ?? undefined)} onHandle={(id, outcome) => void inbox.current!.handle(id, outcome)} onRefresh={() => void inbox.current!.refresh()} onClose={() => setInboxOpen(false)} />}
       {(waiting.length > 0 || waitingNotices.length > 0) && !inboxOpen && <button className="waiting-alert" onClick={() => showWaitingResults()}>{waiting.length} Codex results waiting · Inspect</button>}
-      {notice && <div className="notice"><span>{notice}</span><button className="icon" aria-label="Dismiss notice" onClick={() => setNotice('')}>×</button></div>}
-      {error && <div className="error-bar" role="alert"><span>{error}</span>{error.includes('another editor') && <button disabled={busy || aiBusy} onClick={() => void open(false, true)}>Reload disk</button>}<button className="icon" aria-label="Dismiss error" onClick={() => setError('')}>×</button></div>}
+      {notice && <div className="notice"><span>{notice}</span>{notice.includes('Locate paper…') && !error.includes('Locate paper…') && locateAction}<button className="icon" aria-label="Dismiss notice" onClick={() => setNotice('')}>×</button></div>}
+      {error && <div className="error-bar" role="alert"><span>{error}</span>{error.includes('Locate paper…') && locateAction}{error.includes('Reconnect review') && <button disabled={busy || aiBusy || locked} onClick={() => void reconnectReview()}>Reconnect review</button>}{error.includes('Sign in for ME') && <button onClick={() => setSettingsOpen(true)}>Sign in for ME…</button>}{error.includes('another editor') && <button disabled={busy || aiBusy} onClick={() => void open(false, true)}>Reload disk</button>}<button className="icon" aria-label="Dismiss error" onClick={() => setError('')}>×</button></div>}
       {buildRetry && <BuildPreparationPanel dismiss={() => setBuildRetry(null)} key={buildRetry.id} preparation={buildRetry.preparation} disabled={busy || aiBusy || locked} stale={text !== buildRetry.source || buildRetry.acceptIds.length > 0 && JSON.stringify(buildRetry.acceptIds.map(id => comments.find(c => c.id === id))) !== buildRetry.comment} prepare={() => buildAssistance() as Promise<BuildInputHelpPreview>} ask={preview => buildAssistance(preview) as Promise<import('../shared/build-input-help.ts').BuildInputHelpResult>} compile={(selectedPaths, limits) => void compile(buildRetry.acceptId, undefined, { selectedPaths, limits, acceptIds: buildRetry.acceptIds })} />}
 
       <div ref={workspace} className={`workspace layout-${arrangement} ${commentsHidden ? 'comments-hidden' : ''} ${docMode === 'text' ? 'plain-document' : ''}`} data-surface={compactTab} style={{ ...(compareOpen || pdfReview ? { display: 'none' } : {}), '--source-fr': paneSizes[0] * 100 + 'fr', '--review-fr': paneSizes[1] * 100 + 'fr', '--pdf-fr': paneSizes[2] * 100 + 'fr' } as CSSProperties}>
         {classic && <nav className="classic-tools" aria-label="Classic writing controls">
           <button title="Write" aria-pressed={classicSurface === 'source'} onClick={() => setClassicSurface('source')}>Write</button>
           <button title="PDF or text comparison" aria-pressed={classicSurface === 'pdf'} onClick={() => { setClassicSurface('pdf'); setPdfOpen(true); }}>View</button>
-          <button title="Review with Codex" disabled={aiBusy || busy} onClick={toggleReview}>Review</button>
+          <button title="Review with Codex" disabled={aiBusy || busy} aria-haspopup="dialog" aria-expanded={reviewOpen} aria-controls={reviewOpen ? 'review-request' : undefined} onClick={e => toggleReview(e.currentTarget)}>Review</button>
           <button title="Save source" onClick={() => void save()}>Save</button>
           <button title="Undo" disabled={!canUndo} onClick={() => doHistory()}>Undo</button>
           <button title="Compile current draft" disabled={busy || docMode !== 'latex'} onClick={() => void compile()}>Compile</button>
@@ -1691,10 +1830,10 @@ export function App() {
               <button aria-pressed={laterOnly} onClick={showLater}>Later ({laterCount})</button>
               <button onClick={() => showReviewHistory(!historyRef.current)}>{showHistory ? 'Pending comments' : 'History'}</button>
               <CommentUpdates enabled={autoAddComments} onChange={setAutoAddComments} />
-              {active && <><div className="comment-location"><span className="passage-links"><button className="text-button" title="Go to this comment’s passage in the source" onClick={() => { if (['current', 'stale'].includes(active.validity) && active.to > active.from) goToSource(active.from, active.to); else revealSource(true); }}>Source</button>{docMode === 'latex' && <><span aria-hidden="true">·</span><button className="text-button" aria-label="Show comment in PDF" disabled={busy || pdfLocating || active.validity !== 'current'} title="Show this comment’s current passage in the displayed PDF" onClick={() => showInPdf(active)}>PDF</button></>}</span></div><div className="selected-comment-actions">{['open', 'dismissed'].includes(active.decision) && <button className="text-button" onClick={() => setRejectionTarget(active.id)}>{active.rejectionReason ? 'Edit rejection reason…' : 'Rejection reason…'}</button>}{active.decision === 'open' && <button className="text-button" aria-pressed={active.later} onClick={markLater}>{active.later ? 'Return to pending' : 'Later'}</button>}{active.decision === 'open' && active.replacement !== null && <button className="text-button" onClick={() => finishComment('resolved')}>Mark addressed manually</button>}{['dismissed', 'resolved'].includes(active.decision) && <button className="text-button" onClick={() => { if (patch(active.id, { decision: 'open' }, true)) { historyRef.current = false; setShowHistory(false); choose(active.id); } }}>Reopen</button>}<button className="text-button" disabled={discussionBusy || effortBusy || attachmentBusy || attachmentPending || (aiBusy && !sectionRun.current?.canDiscuss)} title="Ask Codex to reconsider this comment with at least high effort. Your draft stays unchanged." onClick={() => { setNotesOpen(true); void discuss('reconsider'); }}>Think again</button><button className="text-button" onClick={() => previewContext(true)}>Preview request</button><button className="text-button" onClick={() => showAttachments()}>Attach context{referenceState.roots.some(r => r.enabled) ? ` (${referenceState.roots.filter(r => r.enabled).length})` : attachmentPreview ? ` (${attachmentPreview.selections.length})` : '…'}</button></div></>}
+              {active && <><div className="comment-location"><span className="passage-links"><button className="text-button" title="Go to this comment’s passage in the source" onClick={() => { if (['current', 'stale'].includes(active.validity) && active.to > active.from) goToSource(active.from, active.to); else revealSource(true); }}>Source</button>{docMode === 'latex' && <><span aria-hidden="true">·</span><button className="text-button" aria-label="Show comment in PDF" disabled={busy || pdfLocating || active.validity !== 'current'} title="Show this comment’s current passage in the displayed PDF" onClick={() => showInPdf(active)}>PDF</button></>}</span></div><div className="selected-comment-actions">{['open', 'dismissed'].includes(active.decision) && <button className="text-button" onClick={() => setRejectionTarget(active.id)}>{active.rejectionReason ? 'Edit rejection reason…' : 'Rejection reason…'}</button>}{active.decision === 'open' && <button className="text-button" aria-pressed={active.later} onClick={markLater}>{active.later ? 'Return to pending' : 'Later'}</button>}{active.decision === 'open' && active.replacement !== null && <button className="text-button" onClick={() => finishComment('resolved')}>Mark addressed manually</button>}<button className="text-button" disabled={discussionBusy || effortBusy || attachmentBusy || attachmentPending || (aiBusy && !sectionRun.current?.canDiscuss)} title="Ask Codex to reconsider this comment with at least high effort. Your draft stays unchanged." onClick={() => { setNotesOpen(true); void discuss('reconsider'); }}>Think again</button><button className="text-button" onClick={() => previewContext(true)}>Preview request</button><button className="text-button" onClick={() => showAttachments()}>Attach context{referenceState.roots.some(r => r.enabled) ? ` (${referenceState.roots.filter(r => r.enabled).length})` : attachmentPreview ? ` (${attachmentPreview.selections.length})` : '…'}</button></div></>}
               <div className="batch-comment-actions">
                 <button disabled={busy || anchorRepairBusy || locked || !comments.some(needsAnchorRepair)} title="Repair affected comments together with Sol · High · Fast, including during a review. Does not edit the source or accept suggestions." onClick={() => void repairAnchors()}>{anchorRepairBusy ? 'Repairing anchors…' : `Repair anchors (${comments.filter(needsAnchorRepair).length})`}</button>
-                <button disabled={busy || locked || !bulkPlan.ids.length} title={`${docMode === 'text' ? 'Apply without compiling.' : 'Compile once, then apply.'} ${bulkPlan.leftPending} other comments remain pending. One Undo restores all changes.`} onClick={acceptAll}>Accept all applicable ({bulkPlan.ids.length})</button>
+                <BulkAcceptButton text={text} comments={comments} disabled={busy || locked} isText={docMode === 'text'} accept={acceptAll} />
                 <button disabled={busy || locked || !pending.some(c => !c.later)} title="Reject pending comments, even with missing passages. Kept in History with discussions; Later is unchanged. One Undo restores the batch." onClick={rejectRemaining}>Reject all remaining ({pending.filter(c => !c.later).length})</button>
               </div>
             </CommentDetails>
@@ -1702,7 +1841,7 @@ export function App() {
           </nav>
           <div className="review-content" ref={reviewScroll} onScroll={e => { if (!commentsHidden) lastReviewTop.current = e.currentTarget.scrollTop; }}>
           {overviewOpen && <CommentOverview comments={comments} activeId={activeId} onChoose={c => inspectComment(c.id)} />}
-          {pdfReview ? null : active ? reviewInspector : reviewBusy ? null : <div className="empty-comments"><h2>{laterOnly ? 'No comments for later' : visible.length ? 'Choose a comment' : 'No pending comments'}</h2><p>Request a Codex review or import saved comments to work through suggestions beside the source.</p><button onClick={() => { if (!reviewOpen) toggleReview(); }} disabled={aiBusy || busy || effortBusy || compareOpen}>Review with Codex</button></div>}
+          {pdfReview ? null : active ? reviewInspector : reviewBusy ? null : <div className="empty-comments"><h2>{laterOnly ? 'No comments for later' : visible.length ? 'Choose a comment' : 'No pending comments'}</h2><p>Request a Codex review or import saved comments to work through suggestions beside the source.</p><button aria-haspopup="dialog" aria-expanded={reviewOpen} aria-controls={reviewOpen ? 'review-request' : undefined} onClick={e => { if (reviewOpen) reviewType.current?.focus(); else toggleReview(e.currentTarget); }} disabled={aiBusy || busy || effortBusy || compareOpen}>Review with Codex</button></div>}
           </div>
           {active && <div className="review-decisions" aria-label="Comment decisions">
             {inspecting && <div className="accepted-inspection" role="status"><strong>Applied · inspect the PDF</strong><button className="primary" onClick={e => { if (e.detail > 1) return; move(1); }}>Next comment →</button></div>}
@@ -1750,13 +1889,13 @@ export function App() {
       pdfLabel={pdfReview ? reviewPdfLabel : representation === 'changes' ? changesExport?.label ?? 'No Changes PDF available yet' : preview ? previewPdfLabel : viewCandidate ? 'Candidate PDF · not applied' : freshness}
       pdfExports={filePdfExports} savePdf={id => { setFilesOpen(false); void savePdfSnapshot(id); }} compilePdf={docMode === 'latex' && !busy ? () => void compileAndExportPdf() : undefined} />}
     {project && <FeedbackPanel key={project.id} projectId={project.id} autoAdd={autoAddComments} onAutoAdd={setAutoAddComments} open={feedbackOpen} contextId={feedbackContextId} text={text} comments={comments} disabled={busy || aiBusy || locked || effortBusy || guidanceDirty} onClose={() => setFeedbackOpen(false)} onPrepare={prepareFeedback} onConvert={convertFeedback} onPause={cancelCodex} onAdopt={adoptFeedback} onInspect={inspectComment} navigationDisabled={locked} onPreview={record => { setContextText(JSON.stringify(feedbackBatchContext(record), null, 2)); setFeedbackOpen(false); setContextOpen(true); }} />}
-    {closeProjectOpen && project && <CloseProjectDialog name={project.name} dirty={dirty} save={() => save(true)} close={() => close(true, true)} preview={prepareProjectCleanup} confirm={id => window.editor.confirmProjectCleanup(project.id, id)} cancel={cancelProjectCleanup} done={async () => { await window.editor.cancelProjectCleanup(); window.location.reload(); }} />}
-    <PendingChats projectId={project?.id ?? null} status={error} /><HelpChatDrawer folderAccess={referenceState.projectFolder} folderAccessBusy={folderAccessBusy} folderAccessDisabled={aiBusy || chatBusy} onFolderAccess={next => void changeFolderAccess(next)} guidanceKey={JSON.stringify([savedInstructions, savedPreferences])} open={helpChatOpen} projectId={project?.id ?? null} paperName={project?.name ?? ""} paperPath={project?.path ?? ""} blocked={busy || chatBusy || locked || effortBusy} status={chatStatus} close={() => setHelpChatOpen(false)} capture={captureChat} send={sendChat} addedCommentIds={comments.map(c => c.id)} add={addChatComment} go={(turn, pdf, id) => { void goChatPassage(turn, pdf, id).catch(e => setError(errorText(e))); }} context={() => { setHelpChatOpen(false); showAttachments(); }} guidance={() => { setHelpChatOpen(false); setGuidanceOpen(true); }} sources={() => setSourcesOpen(true)} />
+    {closeProjectOpen && project && <CloseProjectDialog name={project.name} dirty={dirty} saveAndClose={() => close(true, true, true)} close={() => close(true, true)} preview={prepareProjectCleanup} confirm={id => window.editor.confirmProjectCleanup(project.id, id)} cancel={cancelProjectCleanup} done={async () => { await window.editor.cancelProjectCleanup(); window.location.reload(); }} />}
+    <PendingChats projectId={project?.id ?? null} status={error} /><HelpChatDrawer folderAccess={referenceState.projectFolder} folderAccessBusy={folderAccessBusy} folderAccessDisabled={aiBusy || chatBusy} onFolderAccess={next => void changeFolderAccess(next)} guidanceKey={JSON.stringify([savedInstructions, savedPreferences])} open={helpChatOpen} projectId={project?.id ?? null} paperName={project?.name ?? ""} blocked={busy || chatBusy || locked || effortBusy} status={chatStatus} close={() => setHelpChatOpen(false)} capture={captureChat} send={sendChat} addedCommentIds={comments.map(c => c.id)} add={addChatComment} go={(turn, pdf, id) => { void goChatPassage(turn, pdf, id).catch(e => setError(errorText(e))); }} context={() => { setHelpChatOpen(false); showAttachments(); }} guidance={() => { setHelpChatOpen(false); setGuidanceOpen(true); }} sources={() => setSourcesOpen(true)} />
     {usageOpen && <UsagePanel close={() => setUsageOpen(false)} disabled={busy || aiBusy || chatBusy || anchorRepairBusy || locked || effortBusy || reviewControlBusy} />}
     {dataCleanupOpen && <DataCleanupPanel list={listDataCleanup} close={async () => { await cancelProjectCleanup(); setDataCleanupOpen(false); }} />}
     {settingsOpen && <SettingsPanel onCleanup={() => { setSettingsOpen(false); setDataCleanupOpen(true); }} onUsage={() => { setSettingsOpen(false); setUsageOpen(true); }} key={project?.id ?? 'application'} initialSection={settingsSection} onClose={() => { setSettingsOpen(false); setSettingsSection(undefined); }} disabled={busy || aiBusy || chatBusy || anchorRepairBusy || locked || effortBusy} paper={project ? { id: project.id, name: project.name, settings: { engine, effort, fastMode, localEditsOnly, preserveVoice }, save: savePaperReviewSettings } : undefined} />}
     {helpOpen && <HelpPanel initialQuery={helpQuery} onClose={() => setHelpOpen(false)} />}
-    {recentProjectsOpen && <RecentProjects current={project?.path} close={() => setRecentProjectsOpen(false)} open={id => { setRecentProjectsOpen(false); void open(false, false, false, id); }} browse={() => { setRecentProjectsOpen(false); void open(); }} />}
+    {recentProjectsOpen && <RecentProjects current={project?.path} close={() => setRecentProjectsOpen(false)} open={id => { setRecentProjectsOpen(false); void open(false, false, false, id); }} browse={locate => { setRecentProjectsOpen(false); void open(false, false, false, undefined, locate); }} />}
     {textImportPreview && <TextImportDialog key={textImportPreview.id} preview={textImportPreview} save={encoding => textImport.current!.save(encoding)} cancel={() => textImport.current!.cancel()} />}
   </main>{locked && !closeProjectOpen && !textImportPreview && <div className="work-barrier" role="status">{gate.current.closing ? 'Finishing pending work and saving recovery before closing…' : gate.current.committing ? 'Recording changes…' : 'Opening paper…'}</div>}</>;
 }

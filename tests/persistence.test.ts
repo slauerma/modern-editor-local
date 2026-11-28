@@ -1,3 +1,4 @@
+import { createBuildRecord } from '../src/main/build-records.ts';
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
@@ -272,21 +273,21 @@ test('renderer comment edits and result adoption check source plus review before
   assert.throws(() => validateReviewTransaction(state.update({ changes: { from: text.length, insert: 'y'.repeat(2000) } }), current), /32000000 UTF-8 bytes/);
   assert.equal(state.doc.toString(), text);
   const answer: WaitingResult = { schemaVersion: 1, kind: 'reply', id: randomUUID(), rootFile: 'paper.tex', sourceHash: digest(text), createdAt: date, commentId: 'discussion', original: 'Claim', answer: { reply: 'y'.repeat(2000), replacement: null, packages: [] } };
-  let installed = 0, acknowledged = 0, flushed = 0, shown: WaitingResult[] = []; const errors: unknown[] = [];
+  let installed = 0, acknowledged = 0, flushed = 0, shown: WaitingResult[] = [], notices: string[] = []; const errors: unknown[] = [];
   const inbox = new ResultInbox({ input: () => current, locked: () => false, begin: () => () => {}, install: () => { installed++; }, flush: async () => { flushed++; },
     api: { waitingResults: async () => ({ items: [answer], notices: [] }), acknowledgeResult: async () => { acknowledged++; } },
-    changed: items => { shown = items; }, error: error => { errors.push(error); } });
+    changed: (items, messages) => { shown = items; notices = messages; }, error: error => { errors.push(error); } });
   await inbox.refresh();
   assert.equal(installed, 0); assert.equal(acknowledged, 0); assert.equal(flushed, 0);
-  assert.deepEqual(shown, [answer]); assert.equal(errors.length, 1); assert.match(String(errors[0]), /32000000 UTF-8 bytes/);
+  assert.deepEqual(shown, [answer]); assert.equal(errors.length, 0); assert.match(notices.join(' '), /32000000 UTF-8 bytes/);
 });
 test('PDF workspace snapshots respect their smaller reader limit and preserve the previous usable snapshot', async t => {
-  const root = await directory(t), id = randomUUID(), folder = path.join(root, id), owner = path.join(root, 'paper.tex'), source = 'Source';
-  await fs.mkdir(folder); await fs.writeFile(path.join(folder, 'paper.tex'), source); await fs.writeFile(path.join(folder, 'paper.pdf'), '%PDF-1.4\n');
-  await writeJSON(path.join(folder, '.editor-build.json'), { schemaVersion: 1, id }, 1000);
+  const root = await directory(t), id = randomUUID(), cache = path.join(root, 'builds'), folder = path.join(cache, id), owner = path.join(root, 'paper.tex'), source = 'Source';
+  const record = await createBuildRecord(cache, id, owner, source); t.after(() => record.close());
+  await fs.writeFile(path.join(folder, 'paper.tex'), source); await fs.writeFile(path.join(folder, 'paper.pdf'), '%PDF-1.4\n');
   const build = { id, engine: 'pdflatex' as const, success: true, clean: true, sourceHash: digest(source), diagnostics: [], log: '', elapsedMs: 1 };
-  await rememberPdf(folder, owner, build); const before = await inventory(root);
+  await rememberPdf(record, build); const before = await inventory(root);
   const diagnostics = Array.from({ length: 50 }, () => ({ severity: 'warning' as const, message: '界'.repeat(10000) }));
-  await assert.rejects(rememberPdf(folder, owner, { ...build, diagnostics }), /1000000 UTF-8 bytes/);
-  assert.deepEqual(await inventory(root), before); assert.equal((await restorePdf(root, owner, id)).text, source);
+  await assert.rejects(rememberPdf(record, { ...build, diagnostics }), /1000000 UTF-8 bytes/);
+  assert.deepEqual(await inventory(root), before); assert.equal((await restorePdf(cache, owner, id)).text, source);
 });

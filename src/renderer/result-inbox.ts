@@ -1,3 +1,4 @@
+import { ZodError } from 'zod';
 import { bufferSchema, type BufferInput, type Comment, type EditorAPI, type WaitingResult } from '../shared/contracts.ts';
 import { mergeResult, sourceHash } from '../shared/result-arrival.ts';
 
@@ -7,7 +8,7 @@ type Ports = {
   locked(): boolean;
   autoAddComments?(): boolean;
   begin(): (() => void) | null;
-  install(comments: Comment[]): void;
+  install(comments: Comment[], result: WaitingResult): void;
   flush(): Promise<void>;
   changed(items: WaitingResult[], notices: string[], busy: boolean): void;
   error(error: unknown): void;
@@ -36,22 +37,31 @@ export class ResultInbox {
     if (!captured || this.ports.locked() || captured.projectId !== this.owner || captured.review.rootFile !== result.rootFile) return false;
     const same = await sourceHash(captured.text) === result.sourceHash;
     if (automatic && result.kind === 'review') {
-      const autoAdd = result.delivery === 'side-chat-suggest' ? true : this.ports.autoAddComments?.() ?? result.autoAddComments;
+      const autoAdd = result.delivery === 'side-chat-suggest' || result.reassessment ? true : this.ports.autoAddComments?.() ?? result.autoAddComments;
       if (autoAdd === false || (!same && autoAdd !== true)) return false;
     } else if (automatic && !same) return false;
     const now = this.ports.input();
     if (!now || now.projectId !== captured.projectId || now.text !== captured.text || this.ports.locked()) return false;
     if (automatic && result.kind === 'reply' && !now.review.comments.some(c => c.id === result.commentId && c.original === result.original)) return false;
-    const comments = mergeResult(now.text, now.review.comments, result, same);
-    // Reject an answer that would overflow the complete recovery envelope before
-    // installing it. It remains available on disk and is never acknowledged.
-    bufferSchema.parse({ ...now, review: { ...now.review, comments } });
+    let comments: Comment[];
+    try {
+      comments = mergeResult(now.text, now.review.comments, result, same);
+      bufferSchema.parse({ ...now, review: { ...now.review, comments } });
+    } catch (error) {
+      if (!automatic) throw error;
+      const label = result.kind === 'reply' ? now.review.comments.find(c => c.id === result.commentId)?.title : result.comments[0]?.title;
+      const reason = error instanceof ZodError ? error.issues[0]?.message ?? 'This result exceeds the paper’s review limits.' : error instanceof Error ? error.message : String(error);
+      this.notices.push(`Could not add “${label || 'Saved result'}” (${new Date(result.createdAt).toLocaleString()}). ${reason.slice(0, 500)}`);
+      this.publish();
+      return false;
+    }
+    // Storage and acknowledgement errors below must stop this pass for every item.
     if (result.kind === 'review' && result.originRequestId && this.ports.ready && !this.readiness.has(result.id) && !this.reported.has(result.originRequestId)) {
       const existing = new Set(now.review.comments.map(c => c.id));
       const ids = comments.filter(c => !existing.has(c.id) && c.decision === 'open' && (c.replacement === null || c.validity === 'current')).map(c => c.id);
       if (ids.length) this.readiness.set(result.id, { requestId: result.originRequestId, projectId: captured.projectId, ids, persisted: false, delivery: automatic ? 'automatic' : 'manual' });
     }
-    this.ports.install(comments);
+    this.ports.install(comments, result);
     // Receipt follows recovery. On failure the retained answer can be retried
     // without duplicating comments or replacing a hand-edited proposal.
     await this.ports.flush();

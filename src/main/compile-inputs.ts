@@ -5,6 +5,8 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { userInfo } from 'node:os';
 import { digest, readRegularFile } from './files.ts';
+import { readBuildFile } from './build-records.ts';
+import { captureBuildDirectory, type BuildDirectoryIdentity } from './build-input-plan.ts';
 
 export type Toolchain = { directories: string[]; files: string[] };
 export type RecordedInput = { path: string; hash: string };
@@ -34,8 +36,9 @@ export async function toolchainPaths(executable: string, env: NodeJS.ProcessEnv,
   return { directories: await canonical(roots.split(path.delimiter)), files: await canonical(config.split(/\r?\n/)) };
 }
 
-export async function recordedInputs(directory: string, stem: string, toolchain: Toolchain, texCache: string) {
-  const fls = (await readRegularFile(path.join(directory, stem + '.fls'), 8000000)).toString('utf8');
+export async function recordedInputs(directory: string, stem: string, toolchain: Toolchain, texCache: string, expected?: BuildDirectoryIdentity) {
+  const identity = expected ?? await captureBuildDirectory(directory);
+  const fls = (await readBuildFile(identity, stem + '.fls', 8000000)).toString('utf8');
   let cwd = directory;
   const files = new Set<string>();
   for (const line of fls.split(/\r?\n/)) {
@@ -44,7 +47,7 @@ export async function recordedInputs(directory: string, stem: string, toolchain:
   }
   // BibTeX inputs are recorded by latexmk, not necessarily in TeX's .fls.
   try {
-    const fdb = (await readRegularFile(path.join(directory, stem + '.fdb_latexmk'), 8000000)).toString('utf8');
+    const fdb = (await readBuildFile(identity, stem + '.fdb_latexmk', 8000000)).toString('utf8');
     for (const line of fdb.split(/\r?\n/)) {
       const match = line.match(/^\s+"([^"]+)"\s+[\d.]+\s+\d+\s+[a-f0-9]{32}\s/);
       if (match) files.add(path.resolve(directory, match[1]));

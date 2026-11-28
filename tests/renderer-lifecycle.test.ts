@@ -27,7 +27,7 @@ import { pdfReviewPlan } from '../src/renderer/pdf-review-plan.ts';
 // real CodeMirror/Zod, replacing only DOM painting and the narrow IPC boundary.
 const source = await fs.readFile('src/renderer/App.tsx', 'utf8');
 const syntax = ts.createSourceFile('App.tsx', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
-const names = ['previewSuggestion', 'leavePreview', 'input', 'validateTransaction', 'dispatchTransactions', 'returnToSource', 'flush', 'captureWorkspace', 'flushWorkspace', 'patch', 'compile', 'applyDespiteWarnings', 'acceptAll', 'buildAssistance', 'cancelCompilation', 'acceptWithoutCompile', 'doHistory', 'discuss', 'appendReview', 'addAuthorComment', 'close', 'prepareProjectCleanup', 'cancelProjectCleanup', 'save', 'open', 'load', 'addPreambleAndCompile', 'cancelPreamble', 'cancelPdfNavigation', 'stopPendingPdfNavigation', 'toggleComparison', 'showInPdf', 'navigatePdf', 'clearBuilds', 'decidePdfReview', 'savePdfSnapshot', 'openWorkspacePdf', 'showLatexFromPdf', 'saveRejectionReason'];
+const names = ['previewSuggestion', 'leavePreview', 'input', 'validateTransaction', 'dispatchTransactions', 'returnToSource', 'flush', 'captureWorkspace', 'flushWorkspace', 'patch', 'compile', 'applyDespiteWarnings', 'acceptAll', 'buildAssistance', 'cancelCompilation', 'acceptWithoutCompile', 'doHistory', 'discuss', 'appendReview', 'addAuthorComment', 'close', 'prepareProjectCleanup', 'cancelProjectCleanup', 'saveSource', 'save', 'open', 'load', 'addPreambleAndCompile', 'cancelPreamble', 'cancelPdfNavigation', 'stopPendingPdfNavigation', 'toggleComparison', 'showInPdf', 'navigatePdf', 'clearBuilds', 'decidePdfReview', 'savePdfSnapshot', 'openWorkspacePdf', 'showLatexFromPdf', 'saveRejectionReason'];
 const extracted: string[] = []; let filter = '', bindings = '';
 function visit(node: ts.Node) {
   if (ts.isFunctionDeclaration(node) && names.includes(node.name?.text ?? '')) extracted.push(node.getText(syntax));
@@ -59,12 +59,13 @@ function fixture(text = quote) {
     validateBuild: async (value: any) => { states.validations.push(value); return true; },
     save: async (value: any) => { states.saved = structuredClone(value); },
     cancelBuild: async () => { states.events.push('cancel build'); }, cancelChat: async () => { states.events.push('cancel chat'); }, cancelAnchorRepair: async () => { states.events.push('cancel anchors'); }, cancelCodex: async () => { states.events.push('cancel codex'); },
+    reserveCleanup: async () => {}, closeFailed: async () => {},
     finishClose: async () => { states.events.push('closed'); },
   };
   const scope: any = {
     traceInteraction: (action: string, fields: unknown) => { (states.interactions ??= []).push({ action, fields }); },
     defaultReviewSettings, defaultEditPreferences, EditorState, Transaction, isolateHistory, undo, redo, documentMode, documentModeNotice, attachmentPromptContext, defaultKeymap, historyKeymap, commentSchema, crypto, defaultWorkspace, workspaceSchema, ...reviewTools, ...stateTools, ...preambleTools, ...contextTools, ...acceptanceTools, ...previewTools,
-    document: { body: {}, activeElement: {} }, requestAnimationFrame: (callback: () => void) => { states.frame = callback; }, setCompareOpen: () => {},
+    document: { body: {}, activeElement: {} }, HTMLElement: class {}, requestAnimationFrame: (callback: () => void) => { states.frame = callback; }, setCompareOpen: () => {},
     lastSource: { current: null }, lastReviewTop: { current: 0 }, revealPdf: () => {}, revealSource: () => {}, workspaceValues: { current: defaultWorkspace() }, restoredSource: { current: null }, laterRef: { current: false }, discussionLock: { current: false }, autoAddRef: { current: true }, followPending: { current: null }, followTasks: { current: new LatestTask() },
     comparisonRefresh: { current: 0 }, setComparisonVersions: (value: unknown) => { states.ComparisonVersions = value; },
     sourcePosition: () => defaultWorkspace().source,
@@ -76,7 +77,7 @@ function fixture(text = quote) {
     warningAcceptance: null, laterOnly: false, pdfReviewBuilds: [], pdfReview: false, pdfReviewPlan,
     pdfSession: { id: 'pdf-session', original: text, comments: [c] },
     approvedBuildInputs: { current: undefined }, buildHelpEpoch: { current: 0 }, buildRetry: null,
-    displayedBuild: { current: null }, pdfRequest: { current: 0 }, keyboardReviewFocus: { current: null },
+    displayedBuild: { current: null }, pdfRequest: { current: 0 }, focusAfterCommit: { current: null },
     cleanupActive: { current: false }, setCloseProjectOpen: (value: boolean) => { states.CloseProjectOpen = value; }, gate: { current: gate }, window: { editor: api }, view: { current: editor }, projectRef: { current: p }, reviewRef: { current: review }, activeRef: { current: c.id }, historyRef: { current: false }, active: c,
     attachmentPreview: null, attachmentBusy: false, attachmentPending: false, codexCancelEpoch: { current: 0 }, viewCandidate: false, busy: false, aiBusy: false, effortBusy: false, engine: 'pdflatex', errorText: (e: Error) => e.message,
     setError: (e: string) => states.errors.push(e), setNotice: (v: string) => { states.notice = v; }, setStatus: (v: string) => { states.status = v; },
@@ -86,7 +87,7 @@ function fixture(text = quote) {
   for (const setter of ['PdfReview', 'PdfSession', 'PdfReviewBuilds', 'PdfReviewExports', 'AutoAddComments', 'BuildRetry', 'ReferenceState', 'SourcesOpen', 'FilesOpen', 'ChangesExport', 'Inspection', 'GuidanceOpen', 'SavedPreferences', 'LocalEditsOnly', 'PreserveVoice', 'Classic', 'ClassicSurface', 'ClassicDetails', 'AnchorRepairStatus', 'AnchorRepairReport', 'ChatStatus']) scope['set' + setter] = (value: any) => { states[setter] = value; };
   states.changeEvents = { accepted: 0, saved: 0 };
   scope.setReviewMode = (value: string) => { states.ReviewMode = value; };
-  for (const setter of ['ReviewHasConversation', 'ReviewScope', 'ReviewSelection', 'ReviewOptionsOpen']) scope['set' + setter] = (value: any) => { states[setter] = value; };
+  for (const setter of ['ReviewHasConversation', 'ReviewNeedsReconnect', 'ReviewHistoryUnavailable', 'ReviewScope', 'ReviewSelection', 'ReviewOptionsOpen']) scope['set' + setter] = (value: any) => { states[setter] = value; };
   scope.setRejectionTarget = (value: string | null) => { states.RejectionTarget = value; };
   scope.setChangeEvents = (value: any) => { states.changeEvents = typeof value === 'function' ? value(states.changeEvents) : value; };
   scope.setWarningAcceptance = (value: any) => { states.WarningAcceptance = value; scope.warningAcceptance = value; };
@@ -170,6 +171,13 @@ test('cleanup preview settles all lanes and recovery, locks editing until cancel
   await f.scope.cancelProjectCleanup(); assert.equal(f.gate.locked, false); assert.equal(f.scope.cleanupActive.current, false);
   assert.equal(f.states.CloseProjectOpen, false); assert.equal(f.scope.projectRef.current.id, 'p1');
 });
+test('another open window vetoes cleanup before anything is cancelled or written', async () => {
+  const f = fixture();
+  f.api.reserveCleanup = async () => { throw new Error('Close the other paper window'); };
+  await assert.rejects(f.scope.prepareProjectCleanup(), /other paper window/);
+  assert.deepEqual(f.states.events, []); assert.deepEqual(f.states.writes, []);
+  assert.equal(f.gate.locked, false);
+});
 test('failed initial cleanup preview releases both barriers without losing the draft', async () => {
   const f = fixture(); let cancelled = false;
   f.api.previewProjectCleanup = async () => { throw new Error('Cannot verify owner'); };
@@ -192,12 +200,50 @@ test('Close project waits for cancelled work and final recovery before clearing 
   assert.deepEqual(f.states.events, ['cancel build', 'cancel chat', 'cancel anchors', 'cancel codex', 'project cleared', 'home']);
   assert.equal(f.states.saved, undefined); assert.equal(f.editor.state.doc.toString(), text);
 });
-for (const phase of ['recovery', 'workspace', 'close']) test(`Close project keeps the buffer available when ${phase} persistence fails`, async () => {
+test('Save file and close writes the final draft before closing the project', async () => {
+  const f = fixture(), pending = f.gate.begin('codex')!;
+  f.editor.dispatch({ changes: { from: 0, insert: 'Latest draft. ' } });
+  const text = f.editor.state.doc.toString();
+  f.api.closeProject = async () => { assert.equal(f.states.saved.text, text); f.states.events.push('project closed'); };
+  f.scope.window.location = { reload: () => f.states.events.push('home') };
+  const closing = f.scope.close(true, true, true); await turns();
+  assert.equal(f.states.saved, undefined);
+  pending(); await closing;
+  assert.equal(f.states.writes.at(-1).text, text);
+  assert.deepEqual(f.states.events.slice(-2), ['project closed', 'home']);
+});
+test('a failed Save file and close keeps the draft available for retry or recovery-only close', async () => {
+  const f = fixture();
+  f.api.save = async () => { throw new Error('Source changed on disk'); };
+  f.api.closeProject = async () => { f.states.events.push('project closed'); };
+  f.scope.window.location = { reload: () => f.states.events.push('home') };
+  await assert.rejects(f.scope.close(true, true, true), /Source changed on disk/);
+  assert(!f.states.events.includes('project closed')); assert(!f.states.events.includes('home'));
+  assert.equal(f.editor.state.doc.toString(), quote); assert.equal(f.gate.locked, false);
+  await f.scope.close(true, true);
+  assert.deepEqual(f.states.events.slice(-2), ['project closed', 'home']);
+});
+test('Close project returns home with recovery intact when only the reading position cannot be saved', async () => {
+  const f = fixture();
+  f.scope.workspaceWriter.current = new RecoveryWriter(async () => { throw new Error('Read-only directory'); }, () => {});
+  f.api.closeProject = async () => { assert.equal(f.states.writes.at(-1).text, quote); };
+  f.scope.window.location = { reload: () => f.states.events.push('home') };
+  await f.scope.close(true, true);
+  assert.equal(f.states.events.at(-1), 'home'); assert.match(f.states.notice, /Reading position could not be saved/);
+});
+test('cleanup still requires the reading position write to finish before previewing removal', async () => {
+  const f = fixture();
+  f.scope.workspaceWriter.current = new RecoveryWriter(async () => { throw new Error('Read-only directory'); }, () => {});
+  f.api.cancelProjectCleanup = async () => { f.states.events.push('cancel cleanup'); };
+  f.api.previewProjectCleanup = async () => { assert.fail('Cleanup preview must wait for persistence'); };
+  await assert.rejects(f.scope.prepareProjectCleanup(), /Read-only directory/);
+  assert.equal(f.states.events.at(-1), 'cancel cleanup'); assert.equal(f.gate.locked, false);
+});
+for (const phase of ['recovery', 'close']) test(`Close project keeps the buffer available when ${phase} persistence fails`, async () => {
   const f = fixture(); let reloads = 0;
   f.scope.window.location = { reload: () => reloads++ };
   f.api.closeProject = async () => { if (phase === 'close') throw new Error('Storage unavailable'); };
   if (phase === 'recovery') f.api.persist = async () => { throw new Error('Storage unavailable'); };
-  if (phase === 'workspace') f.scope.workspaceWriter.current = new RecoveryWriter(async () => { throw new Error('Storage unavailable'); }, () => {});
   await assert.rejects(f.scope.close(true, true), /Storage unavailable/);
   assert.equal(reloads, 0); assert.equal(f.gate.locked, false);
   assert.equal(f.scope.projectRef.current.id, 'p1'); assert.equal(f.editor.state.doc.toString(), quote);
@@ -443,6 +489,15 @@ test('first Save after recovery keeps the comparison label and actual reference 
   assert.deepEqual(f.states.errors.filter(Boolean), []);
 });
 
+test('Locate keeps the open draft when the ordinary recovery destination is unavailable', async () => {
+  const f = fixture(), draft = f.editor.state.doc.toString();
+  f.api.persist = async () => { throw new Error('Old location is unavailable'); };
+  let selected = false;
+  f.api.openProject = async (locate: boolean) => { selected = locate; return null; };
+  await f.scope.open(false, false, false, undefined, true);
+  assert(selected); assert.equal(f.scope.projectRef.current.id, 'p1');
+  assert.equal(f.editor.state.doc.toString(), draft); assert.equal(f.states.writes.length, 0);
+});
 test('closing during project handoff cannot combine the new project id with the old source', async () => {
   const f = fixture(), opened = deferred<any>(); f.api.openProject = () => opened.promise;
   const opening = f.scope.open(); await turns(); assert(f.gate.locked);
@@ -682,6 +737,7 @@ test('opening another paper clears the latest outgoing Codex context', () => {
   assert.equal(f.states.ContextText, ''); assert.equal(f.states.ContextOpen, false);
   assert.equal(f.states.ReviewMode, 'continue'); assert.equal(f.states.RejectionTarget, null);
   assert.equal(f.states.ReviewHasConversation, false); assert.equal(f.states.ReviewScope, 'document');
+  assert.equal(f.states.ReviewNeedsReconnect, false); assert.equal(f.states.ReviewHistoryUnavailable, false);
   assert.equal(f.states.ReviewSelection, null); assert.equal(f.states.ReviewOptionsOpen, false);
   assert.equal(f.states.PdfReview, false); assert.equal(f.states.PdfSession, null); assert.deepEqual(f.states.PdfReviewBuilds, []);
 });

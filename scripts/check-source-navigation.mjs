@@ -1,3 +1,4 @@
+import { editorWindowProbe } from './editor-window-probe.mjs';
 // Isolated native navigation check: synthetic manuscript, real TeX/SyncTeX,
 // no model/account calls, and no changes to the author's running editor.
 import fs from 'node:fs/promises';
@@ -27,7 +28,7 @@ compiler.locateSource=async input=>{navigationProbe.sourceCalls++;if(navigationP
 globalThis.__navigationProbe=navigationProbe;
 `;
 await build({ entryPoints: [path.join(appRoot, 'src/main/index.ts')], outfile: path.join(copy, 'dist/main.cjs'), bundle: true, platform: 'node', format: 'cjs', target: 'node22', external: ['electron'],
-  plugins: [{ name: 'navigation-probe', setup(b) { b.onLoad({ filter: /src\/main\/index\.ts$/ }, async a => ({ contents: await fs.readFile(a.path, 'utf8') + injection, loader: 'ts' })); } }] });
+  plugins: [editorWindowProbe(injection)] });
 const reader = await build({ stdin: { contents: `
 import {EditorView} from '@codemirror/view';
 import {undoDepth} from '@codemirror/commands';

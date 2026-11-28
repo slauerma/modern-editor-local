@@ -1,4 +1,6 @@
 // Sign in or inspect the exact CLI shipped as a locked dependency of this checkout.
+import { codexHome, loginRuntime, prepareCodexHome, codexEnvironment, codexStorageArgs } from '../src/main/codex-home.ts';
+import { prepareRuntimeStorage } from '../src/main/runtime-storage.ts';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { verifyManagedCodex } from '../src/main/managed-codex.ts';
@@ -12,7 +14,12 @@ if (!['--version', 'login'].includes(args[0]) ||
 } else {
   try {
     const binary = await verifyManagedCodex(fileURLToPath(new URL('../', import.meta.url)));
-    const child = spawn(binary, args, { stdio: 'inherit', shell: false });
+    const runtime = loginRuntime(), home = codexHome(runtime);
+    if (args[0] === 'login') {
+      await prepareRuntimeStorage({ directory: runtime, isolated: process.env.MODERN_EDITOR_RUNTIME_DIR !== undefined, legacyDirectory: fileURLToPath(new URL('../.runtime', import.meta.url)) });
+      await prepareCodexHome(home);
+    }
+    const child = spawn(binary, [...codexStorageArgs(home), ...args], { env: codexEnvironment(home), stdio: 'inherit', shell: false });
     const forward = signal => { if (child.exitCode === null && child.signalCode === null) child.kill(signal); };
     const interrupt = () => forward('SIGINT'), terminate = () => forward('SIGTERM');
     process.on('SIGINT', interrupt); process.on('SIGTERM', terminate);

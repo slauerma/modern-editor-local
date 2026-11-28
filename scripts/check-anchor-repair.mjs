@@ -1,3 +1,4 @@
+import { editorWindowProbe } from './editor-window-probe.mjs';
 // Isolated native UI test. Synthetic text, real persistence, controlled model replies.
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -29,7 +30,7 @@ CodexClient.prototype.listModels=async()=>['gpt-6-astra','gpt-6-luna'].map(id=>(
 globalThis.__anchorProbe=probe;
 `;
 await build({ entryPoints: [path.join(repo, 'src/main/index.ts')], outfile: path.join(copy, 'dist/main.cjs'), bundle: true, platform: 'node', format: 'cjs', target: 'node22', external: ['electron'],
-  plugins: [{ name: 'anchor-probe', setup(b) { b.onLoad({ filter: /src\/main\/index\.ts$/ }, async a => ({ contents: await fs.readFile(a.path, 'utf8') + injection, loader: 'ts' })); } }] });
+  plugins: [editorWindowProbe(injection)] });
 const reader = await build({ stdin: { contents: `
 import {EditorView} from '@codemirror/view';
 const view=()=>EditorView.findFromDOM(document.querySelector('.source-pane .cm-content'));
@@ -109,7 +110,7 @@ try {
   await shot('04-model-and-standard-effort'); await page.keyboard.press('Escape');
   receipt.checks.push('Review → Model opens and focuses the existing selector. Choosing and saving Astra preserves the review instructions and persists the choice. Actions displays the model and standard effort labels. Catalog is controlled, no live model lookup.');
 
-  await button('Actions ▾').click(); await button('Close project').click(); await button('Close and keep data').click(); await button('Open a LaTeX or text file').waitFor(); await open();
+  await button('Actions ▾').click(); await button('Close project').click(); await button(/^Close (and keep data|with recovery copy)$/).click(); await button('Open a LaTeX or text file').waitFor(); await open();
   assert(await button('Accept').isEnabled()); assert.equal(await fs.readFile(file, 'utf8'), text);
   assert.deepEqual(receipt.rendererErrors, []); receipt.passed = true;
   receipt.checks.push('Repaired anchors survive close/reopen, with the disk manuscript unchanged and no renderer exceptions.');

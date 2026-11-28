@@ -1,7 +1,7 @@
 import { controls } from './tex-structure.ts';
 import { beamerFrames } from './beamer.ts';
 
-export type OutlineEntry = { from: number; to: number; line: number; title: string; label: string; kind: string; level: number };
+export type OutlineEntry = { from: number; to: number; line: number; title: string; label: string; kind: string; level: number; excerpt?: string };
 const levels: Record<string, number> = { part: 0, chapter: 0, section: 1, subsection: 2, subsubsection: 3, paragraph: 4, subparagraph: 5 };
 
 function whitespace(text: string, at: number): number {
@@ -34,7 +34,7 @@ function readable(value: string) {
 export function documentOutline(text: string): OutlineEntry[] {
   const tokens = controls(text), opening = tokens.find(c => c.name === 'begin' && c.argument === 'document');
   const ending = tokens.find(c => c.name === 'end' && c.argument === 'document');
-  const entries: OutlineEntry[] = [], environments: { name: string; from: number; title: string }[] = [];
+  const entries: OutlineEntry[] = [], environments: { name: string; from: number; bodyFrom: number; title: string }[] = [];
   let line = 1, scanned = 0, heading: OutlineEntry | undefined;
   for (const c of tokens) {
     for (; scanned < c.from; scanned++) if (text[scanned] === '\n') line++;
@@ -51,7 +51,7 @@ export function documentOutline(text: string): OutlineEntry[] {
     } else if (c.name === 'begin') {
       const name = group(text, at); if (!name || name.value.trim() === 'document') continue;
       const title = group(text, name.to, '[', ']');
-      environments.push({ name: name.value.trim(), from: c.from, title: title ? readable(title.value) : '' });
+      environments.push({ name: name.value.trim(), from: c.from, bodyFrom: title?.to ?? name.to, title: title ? readable(title.value) : '' });
     } else if (c.name === 'end') {
       const index = environments.map(e => e.name).lastIndexOf(c.argument);
       if (index >= 0) environments.splice(index);
@@ -60,6 +60,7 @@ export function documentOutline(text: string): OutlineEntry[] {
       const environment = environments.at(-1);
       if (!environment && heading && !heading.label && !text.slice(heading.to, c.from).replace(/%[^\n]*/g, '').trim()) heading.label = label.value.trim();
       else entries.push({ from: c.from, to: label.to, line, title: environment?.title || environment?.name.replace(/\*$/, '') || 'Label',
+        ...(environment ? { excerpt: text.slice(environment.bodyFrom, environment.bodyFrom + 320).split('\\end{'+environment.name+'}')[0].replace(/\\label\s*\{[^{}]*\}|%[^\n]*/g, '').replace(/\s+/g, ' ').trim().slice(0, 180) } : {}),
         label: label.value.trim(), kind: 'label', level: Math.min(5, (heading?.level ?? 0) + 1) });
     }
   }

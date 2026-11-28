@@ -1,10 +1,10 @@
 // Optional reading-state cache. It never supplies source/review recovery or a
 // fresh-build verdict; restored PDFs are snapshots until the author compiles.
-import fs from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
 import { engineSchema, type Build } from '../shared/contracts.ts';
-import { digest, readJSON, readRegularFile, writeJSON } from './files.ts';
+import { digest } from './files.ts';
+import { assertBuildRecord, readBuildRecord, readBuildFile, type BuildRecordWriter } from './build-records.ts';
 
 const hash = z.string().regex(/^[a-f0-9]{64}$/);
 const cachedBuildSchema = z.object({
@@ -15,37 +15,36 @@ const cachedBuildSchema = z.object({
 });
 const snapshotSchema = z.object({ schemaVersion: z.literal(1), owner: z.string().max(10000), build: cachedBuildSchema, pdfHash: hash, syncTexHash: hash.nullable(), preparedSourceHash: hash.optional() });
 
-export async function rememberPdf(directory: string, owner: string, build: Build, expectedHash?: string, originalText?: string) {
+export async function rememberPdf(record: BuildRecordWriter, build: Build, expectedHash?: string) {
   if (build.purpose && build.purpose !== 'paper') throw new Error('A comparison or proposal preview cannot become a restored paper PDF.');
+  const { owner, id, sourceHash } = record.marker;
+  if (build.id !== id || build.sourceHash !== sourceHash) throw new Error('The PDF does not match this build record.');
+  await assertBuildRecord(record);
   const stem = path.basename(owner).replace(/\.(?:tex|txt)$/i, '');
-  const pdf = await readRegularFile(path.join(directory, stem + '.pdf'), 100000000);
+  const pdf = await readBuildFile(record.output, stem + '.pdf', 100000000);
   if (expectedHash && digest(pdf) !== expectedHash) throw new Error('The compiled PDF changed before it could be retained.');
   let syncTexHash: string | null = null;
-  try { syncTexHash = digest(await readRegularFile(path.join(directory, stem + '.synctex.gz'), 32000000)); } catch {}
-  const compiledSource = await readRegularFile(path.join(directory, path.basename(owner)), 2000000);
-  let preparedSourceHash: string | undefined;
-  if (digest(compiledSource) !== build.sourceHash) {
-    if (originalText === undefined || digest(originalText) !== build.sourceHash) throw new Error('The original source snapshot is unavailable.');
-    await fs.writeFile(path.join(directory, '.editor-original-source.tex'), originalText, { flag: 'wx', mode: 0o600 });
-    preparedSourceHash = digest(compiledSource);
-  }
+  try { syncTexHash = digest(await readBuildFile(record.output, stem + '.synctex.gz', 32000000)); } catch {}
+  const compiledSource = await readBuildFile(record.output, path.basename(owner), 2000000);
+  const original = await readBuildFile(record.records, '.editor-original-source.tex', 2000000);
+  if (digest(original) !== build.sourceHash) throw new Error('The original source snapshot changed.');
+  const preparedSourceHash = digest(compiledSource) === build.sourceHash ? undefined : digest(compiledSource);
   const snapshot = snapshotSchema.parse({ schemaVersion: 1, owner, build, pdfHash: digest(pdf), syncTexHash, preparedSourceHash });
-  await writeJSON(path.join(directory, '.editor-pdf-snapshot.json'), snapshot, 1000000);
+  await record.writeSnapshot(snapshot);
 }
 
 export async function restorePdf(cache: string, owner: string, id: string) {
-  z.string().uuid().parse(id);
-  const directory = path.join(cache, id), stat = await fs.lstat(directory);
-  if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error('The PDF snapshot directory is not a regular local directory.');
-  const marker = await readJSON(path.join(directory, '.editor-build.json'), 20000) as { schemaVersion: number; id: string };
-  if (marker.schemaVersion !== 1 || marker.id !== id) throw new Error('Unknown PDF snapshot.');
-  const snapshot = snapshotSchema.parse(await readJSON(path.join(directory, '.editor-pdf-snapshot.json'), 1000000));
-  if (snapshot.owner !== owner || snapshot.build.id !== id) throw new Error('The PDF snapshot belongs to another paper.');
+  const record = await readBuildRecord(cache, id).catch(cause => { throw new Error('This cached PDF has no verified build record. Compile again to regenerate it. Source and review recovery were kept.', { cause }); });
+  const directory = record.output.path;
+  const snapshot = snapshotSchema.parse(JSON.parse((await readBuildFile(record.records, '.editor-pdf-snapshot.json', 1000000)).toString('utf8')));
+  if (snapshot.owner !== owner || record.marker.owner !== owner || snapshot.build.id !== id || record.marker.sourceHash !== snapshot.build.sourceHash) throw new Error('The PDF snapshot belongs to another paper or draft.');
   const stem = path.basename(owner).replace(/\.(?:tex|txt)$/i, ''), pdf = path.join(directory, stem + '.pdf');
-  const compiledSource = await readRegularFile(path.join(directory, path.basename(owner)), 2000000), bytes = await readRegularFile(pdf, 100000000);
+  const compiledSource = await readBuildFile(record.output, path.basename(owner), 2000000), bytes = await readBuildFile(record.output, stem + '.pdf', 100000000);
   if (snapshot.preparedSourceHash && digest(compiledSource) !== snapshot.preparedSourceHash) throw new Error('The prepared PDF source changed.');
-  const source = snapshot.preparedSourceHash ? await readRegularFile(path.join(directory, '.editor-original-source.tex'), 2000000) : compiledSource;
+  const source = await readBuildFile(record.records, '.editor-original-source.tex', 2000000);
+  if (!snapshot.preparedSourceHash && digest(compiledSource) !== snapshot.build.sourceHash) throw new Error('The compiled PDF source changed.');
   if (digest(source) !== snapshot.build.sourceHash || digest(bytes) !== snapshot.pdfHash || bytes.subarray(0, 5).toString() !== '%PDF-') throw new Error('The PDF snapshot changed.');
-  if (snapshot.syncTexHash && digest(await readRegularFile(path.join(directory, stem + '.synctex.gz'), 32000000)) !== snapshot.syncTexHash) throw new Error('The PDF position map changed.');
-  return { build: snapshot.build, text: new TextDecoder('utf-8', { fatal: true }).decode(source), directory, pdf, pdfHash: snapshot.pdfHash, preparedSourceHash: snapshot.preparedSourceHash };
+  if (snapshot.syncTexHash && digest(await readBuildFile(record.output, stem + '.synctex.gz', 32000000)) !== snapshot.syncTexHash) throw new Error('The PDF position map changed.');
+  await assertBuildRecord(record);
+  return { build: snapshot.build, text: new TextDecoder('utf-8', { fatal: true }).decode(source), directory, output: record.output, pdf, pdfHash: snapshot.pdfHash, preparedSourceHash: snapshot.preparedSourceHash };
 }

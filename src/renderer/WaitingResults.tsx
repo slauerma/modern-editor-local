@@ -12,6 +12,6 @@ export function WaitingResults({ items, notices, busy, onHandle, onAddAll, onRef
     {items.map(item => <div className="waiting-result" key={item.id}><details><summary>{item.kind === 'review' ? `${item.comments.length} review comments` : 'Discussion answer'} · {new Date(item.createdAt).toLocaleString()}</summary>
       {item.kind === 'review' ? item.comments.map(c => <div key={c.id}><strong>{c.title}</strong><p>{c.explanation}</p><small>Original</small><pre>{c.original}</pre>{c.replacement !== null && <><small>Proposed replacement</small><pre>{c.replacement}</pre></>}</div>) : <><pre>{item.original}</pre><p>{item.answer.reply}</p>{item.answer.replacement !== null && <pre>{item.answer.replacement}</pre>}{item.answer.alternatives?.map((a, i) => <div key={i}><strong>{a.label}</strong><p>{a.reason}</p><pre>{a.replacement}</pre></div>)}</>}
       <button disabled={busy} onClick={() => onHandle(item.id, 'dismissed')}>Dismiss result</button>
-    </details><button className="waiting-add" disabled={busy} onClick={() => onHandle(item.id, 'adopted')}>{item.kind === 'review' ? 'Add' : 'Attach answer'}</button></div>)}
+    </details><button className="waiting-add" disabled={busy} onClick={() => onHandle(item.id, 'adopted')}>{item.recoveredFromArchive ? 'Retry adding' : item.kind === 'review' ? 'Add' : 'Attach answer'}</button></div>)}
   </section>;
 }

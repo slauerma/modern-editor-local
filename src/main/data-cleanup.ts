@@ -3,7 +3,9 @@ import path from 'node:path';
 import { digest, readRegularFile } from './files.ts';
 import { ProjectCleanup, type CleanupTarget } from './project-cleanup.ts';
 import type { ProjectService } from './project-service.ts';
+import { contextPaperPath } from './recent-projects.ts';
 import type { CleanupMode, CleanupPapers } from '../shared/project-cleanup.ts';
+import { readBuildRecord, buildRecordsRoot } from './build-records.ts';
 
 const HASH = /^[a-f0-9]{64}$/, UUID = /^[a-f0-9-]{36}$/;
 // Discover only ME's own records and state folders beside known papers. Never
@@ -38,12 +40,12 @@ export class DataCleanup {
     try { for (const p of (await this.projects.recentProjects.list()).items) { this.add(p.path); opened.set(p.path, p.openedAt); } }
     catch (e) { notices.push(String(e)); }
     if (this.projects.current) this.add(this.projects.current.path);
-    for (const directory of ['help-chats', 'reference-folders']) {
+    for (const directory of ['help-chats', 'reference-folders', 'paper-guidance']) {
       const dir = path.join(this.runtime, directory);
       for (const name of await names(dir)) {
         if (!name.endsWith('.json') || !HASH.test(name.slice(0, -5))) continue;
         const record = await json(path.join(dir, name)), owner = record?.owner ?? record?.paper;
-        if (typeof owner === 'string' && digest(owner) === name.slice(0, -5)) this.add(owner);
+        if (typeof owner === 'string' && digest(owner) === name.slice(0, -5)) this.add(contextPaperPath(owner));
       }
     }
     const conversations = path.join(this.runtime, 'review-conversations');
@@ -52,14 +54,14 @@ export class DataCleanup {
       for (const id of await names(path.join(conversations, key))) {
         if (!UUID.test(id)) continue;
         const record = await json(path.join(conversations, key, id, 'conversation.json'));
-        if (typeof record?.owner === 'string' && digest(record.owner) === key && record.id === id) this.add(record.owner);
+        if (typeof record?.owner === 'string' && digest(record.owner) === key && record.id === id) this.add(contextPaperPath(record.owner));
       }
     }
     const builds = path.join(this.runtime, 'builds');
-    for (const id of await names(builds)) {
+    for (const id of await names(buildRecordsRoot(builds))) {
       if (!UUID.test(id)) continue;
-      const record = await json(path.join(builds, id, '.editor-build.json'));
-      if (record?.schemaVersion === 1 && record.id === id && typeof record.owner === 'string') this.add(record.owner);
+      try { this.add((await readBuildRecord(builds, id)).marker.owner); }
+      catch { notices.push(`Build ${id} has no verified ownership record. Its files are kept.`); }
     }
     for (const directory of new Set([...this.known.values()].map(p => path.dirname(p.path)))) {
       const documents = path.join(directory, '.modern-editor', 'documents');

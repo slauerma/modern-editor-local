@@ -1,3 +1,4 @@
+import { createBuildRecord } from '../src/main/build-records.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
@@ -5,9 +6,11 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { ProjectService } from '../src/main/project-service.ts';
 import { ProjectCleanup } from '../src/main/project-cleanup.ts';
+import { captureBuildDirectory } from '../src/main/build-input-plan.ts';
 import { DataCleanup } from '../src/main/data-cleanup.ts';
 import { digest, writeJSON } from '../src/main/files.ts';
 import { documentStatePath } from '../src/main/document-state.ts';
+import { commentSchema } from '../src/shared/contracts.ts';
 
 async function setup(t: any) {
   const root = path.resolve('.test-runs', 'data-cleanup-' + randomUUID()), runtime = path.join(root, 'runtime');
@@ -17,15 +20,17 @@ async function setup(t: any) {
   const papers: string[] = [];
   for (const name of ['first.txt', 'second.tex']) {
     const file = path.join(root, name); await fs.writeFile(file, 'Synthetic source.');
-    const p = await service.open(file); await service.persist({ projectId: p.id, text: p.text, review: p.review });
+    const p = await service.open(file);
+    const note = commentSchema.parse({ id: 'note', title: 'Review note', explanation: 'Check this passage.', original: '', replacement: null });
+    await service.persist({ projectId: p.id, text: p.text, review: { ...p.review, comments: [note] } });
     await service.close(p.id); papers.push(file);
   }
   const put = async (file: string, value: unknown) => { await fs.mkdir(path.dirname(file), { recursive: true }); await writeJSON(file, value); };
   const build = async (owner: string, old: boolean) => {
     const id = randomUUID(), dir = path.join(runtime, 'builds', id);
-    await put(path.join(dir, '.editor-build.json'), { schemaVersion: 1, id, owner });
+    const record = await createBuildRecord(path.join(runtime, 'builds'), id, owner, 'Synthetic source.'); await record.close();
     await fs.writeFile(path.join(dir, 'main.log'), 'Synthetic build log');
-    if (old) for (const name of await fs.readdir(dir)) await fs.utimes(path.join(dir, name), 1, 1);
+    if (old) for (const folder of [dir, record.records.path]) for (const name of await fs.readdir(folder)) await fs.utimes(path.join(folder, name), 1, 1);
     return dir;
   };
   return { root, runtime, service, cleanup, data, papers, put, build };
@@ -63,9 +68,11 @@ test('temporary cleanup clears only old complete builds, preserving history and 
   const sourceState = path.join(documentStatePath(f.papers[0]), 'review.json'), original = await fs.readFile(sourceState);
   await f.data.list('temporary', 7);
   const plan = await f.data.preview([digest(f.papers[0])], 'temporary', 7);
-  assert.equal(plan.files.length, 2); assert(plan.files.every(i => i.path.startsWith(old + '/')));
+  const oldRecords = path.join(f.runtime, 'builds-records', path.basename(old));
+  assert.equal(plan.files.length, 5); assert(plan.files.every(i => i.path.startsWith(old + '/') || i.path.startsWith(oldRecords + '/')));
   const result = await f.cleanup.confirm('selected-papers', plan.id); assert(!result.warning); assert.equal(result.reset, 0);
   await assert.rejects(fs.stat(old), { code: 'ENOENT' });
+  await assert.rejects(fs.stat(oldRecords), { code: 'ENOENT' });
   assert.equal(await fs.readFile(path.join(recent, 'main.log'), 'utf8'), 'Synthetic build log');
   assert((await fs.stat(other)).isDirectory()); assert.deepEqual(await fs.readFile(sourceState), original);
 });
@@ -89,7 +96,9 @@ test('unsaved recovery blocks forgetting but remains intact when clearing old bu
 });
 
 test('linked or mismatched records are never cleared and unknown selections are rejected', async t => {
-  const f = await setup(t), chat = path.join(f.runtime, 'help-chats', digest(f.papers[0]) + '.json');
+  const f = await setup(t), file = f.papers[0];
+  const owner = await f.service.recentProjects.contextOwner(file, await captureBuildDirectory(path.dirname(file)));
+  const chat = path.join(f.runtime, 'help-chats', digest(owner) + '.json');
   await f.put(chat, { owner: f.papers[1], messages: ['wrong owner'] });
   const list = await f.data.list('forget', 7); assert.match(list.papers.find(p => p.path === f.papers[0])!.problem!, /ownership/);
   await assert.rejects(f.data.preview([digest('not-known')], 'forget', 7), /Refresh the paper list/);

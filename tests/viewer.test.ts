@@ -1,3 +1,4 @@
+import { createBuildRecord } from '../src/main/build-records.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
@@ -82,15 +83,15 @@ test('txt save, recovery and reopen preserve source and comments; session baseli
   assert.equal(JSON.parse(await fs.readFile(path.join(home, 'session-start.json'), 'utf8')).text, revised);
 });
 test('proposal PDF cannot be stored or restored as an ordinary paper PDF', async t => {
-  const root = path.resolve('.test-runs/viewer-pdf-' + randomUUID()), id = randomUUID(), folder = path.join(root, id), owner = path.join(root, 'draft.txt');
-  await fs.mkdir(folder, { recursive: true }); t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const root = path.resolve('.test-runs/viewer-pdf-' + randomUUID()), id = randomUUID(), cache = path.join(root, 'builds'), folder = path.join(cache, id), owner = path.join(root, 'draft.txt');
+  await fs.mkdir(root, { recursive: true }); t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const record = await createBuildRecord(cache, id, owner, source); t.after(() => record.close());
   await fs.writeFile(path.join(folder, 'draft.txt'), source); await fs.writeFile(path.join(folder, 'draft.pdf'), '%PDF-synthetic');
-  await fs.writeFile(path.join(folder, '.editor-build.json'), JSON.stringify({ schemaVersion: 1, id }));
   const build: Build = { id, purpose: 'paper', engine: 'pdflatex', sourceHash: digest(source), success: true, clean: true, diagnostics: [], log: '', elapsedMs: 1 };
-  await rememberPdf(folder, owner, build);
-  const file = path.join(folder, '.editor-pdf-snapshot.json'), before = await fs.readFile(file);
-  await assert.rejects(rememberPdf(folder, owner, { ...build, purpose: 'proposal' }), /proposal preview/);
-  assert.deepEqual(await fs.readFile(file), before); assert.equal((await restorePdf(root, owner, id)).text, source);
+  await rememberPdf(record, build);
+  const file = path.join(record.records.path, '.editor-pdf-snapshot.json'), before = await fs.readFile(file);
+  await assert.rejects(rememberPdf(record, { ...build, purpose: 'proposal' }), /proposal preview/);
+  assert.deepEqual(await fs.readFile(file), before); assert.equal((await restorePdf(cache, owner, id)).text, source);
   const tampered = JSON.parse(before.toString()); tampered.build.purpose = 'proposal'; await fs.writeFile(file, JSON.stringify(tampered));
-  await assert.rejects(restorePdf(root, owner, id));
+  await assert.rejects(restorePdf(cache, owner, id));
 });

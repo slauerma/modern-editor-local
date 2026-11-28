@@ -8,7 +8,14 @@ export function mergeResult(text: string, existing: Comment[], result: WaitingRe
     const ids = new Set(existing.map(c => c.id));
     const incoming = result.comments.filter(c => !ids.has(c.id) && !isRejectedRepeat(c, existing, text, sameSource)).map(c => ({ ...c, reviewedSourceHash: result.sourceHash, reviewedAt: result.createdAt }));
     const placed = incoming.map(c => sameSource ? locate(text, c, true) : c.validity === 'current' ? adoptComment(text, c) : locate(text, c));
-    return commentsSchema.parse([...existing, ...placed]);
+    const check = result.reassessment;
+    // Keep decisions made while the review was running. On a newer draft,
+    // an answer can be inspected, but cannot retire the old concern automatically.
+    const prior = check && sameSource && (placed.length || !result.comments.length)
+      ? existing.map(c => c.id === check.commentId && c.original === check.original && c.decision === 'open'
+        ? { ...c, decision: 'resolved' as const, reassessedAt: result.createdAt } : c)
+      : existing;
+    return commentsSchema.parse([...prior, ...placed]);
   }
   const target = existing.find(c => c.id === result.commentId);
   if (!target || target.original !== result.original) throw new Error('The original comment is no longer available. This answer remains in waiting results.');

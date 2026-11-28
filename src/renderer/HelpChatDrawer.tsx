@@ -1,4 +1,5 @@
 import { effortOptions } from '../shared/codex-options.ts';
+import { modelDisplayName } from '../shared/codex-models.ts';
 import { useEffect, useRef, useState } from 'react';
 import { ModelNotice } from './ModelNotice.tsx';
 import type { ChatImage, ChatInput, ChatPreview, ChatState, ChatTurn } from '../shared/help-chat.ts';
@@ -16,13 +17,16 @@ import { ProjectFolderControl } from './ProjectFolderControl.tsx';
 type Props = {
   folderAccess?: ProjectFolderAccess; folderAccessBusy?: boolean; folderAccessDisabled?: boolean; onFolderAccess(enabled: boolean): void;
   guidanceKey: string;
-  open: boolean; projectId: string | null; paperName: string; paperPath: string; blocked: boolean; status: string;
+  open: boolean; projectId: string | null; paperName: string; blocked: boolean; status: string;
   close(): void; capture(paper: boolean): Omit<ChatInput, 'message' | 'images' | 'paper' | 'includeComment' | 'includeDiagnostics' | 'includeReferences' | 'model' | 'effort' | 'fastMode'> & { hasSelection?: boolean };
   send(projectId: string | null, previewId: string, suggest?: boolean): Promise<ChatTurn>;
   addedCommentIds: string[];
   add(turn: ChatTurn, commentId?: string): Promise<void>; go(turn: ChatTurn, pdf: boolean, commentId: string): void; sources(): void; context(): void; guidance(): void;
 };
-type ChatDraft = { message: string; images: ChatImage[]; discussion?: ChatInput['discussion']; discussionTitle?: string };
+type ChatDraft = {
+  message: string; images: ChatImage[]; discussion?: ChatInput['discussion']; discussionTitle?: string;
+  paper: ChatInput['paper']; comment: boolean; diagnostics: boolean; references: boolean;
+};
 const messageOf = (e: unknown) => (e instanceof Error ? e.message : String(e)).replace(/^Error invoking remote method '[^']+': Error: /, '');
 
 function EnlargedImage({ image, close }: { image: ChatImage; close(): void }) {
@@ -49,8 +53,14 @@ export function HelpChatDrawer(props: Props) {
     document.addEventListener('pointerdown', dismiss);
     return () => document.removeEventListener('pointerdown', dismiss);
   }, []);
-  const paper = !!props.projectId && !editorOnly;
-  const conversationKey = paper ? props.paperPath : 'editor-help';
+  const paperId = editorOnly ? null : props.projectId;
+  const paper = !!paperId;
+  const conversationKey = paperId ?? 'editor-help';
+  useEffect(() => {
+    for (const key of drafts.current.keys()) {
+      if (key !== 'editor-help' && key !== props.projectId) drafts.current.delete(key);
+    }
+  }, [props.projectId]);
   return <aside className={'help-chat-drawer' + (placement.collapsed ? ' collapsed' : '') + (placement.moving ? ' moving' : '')} style={placement.style} aria-label="Codex Side Chat" hidden={!props.open} onKeyDown={e => {
     if (e.key !== 'Escape') return;
     e.stopPropagation();
@@ -68,9 +78,9 @@ export function HelpChatDrawer(props: Props) {
     </header>
     <div className="chat-body" hidden={placement.collapsed}>
     <details className="chat-settings">
-    <summary aria-label="Side Chat settings">{settings.selected?.name ?? settings.value.model ?? 'Editor default'} · {effortOptions[settings.value.effort].label} effort · {settings.value.fastMode ? 'Fast' : 'Standard'}</summary>
-    <div className="chat-model-controls" title="These settings apply only to Side Chat and are remembered locally.">
-      <label>Model<select aria-label="Side Chat model" value={settings.value.model ?? ''} disabled={props.blocked || settings.loading} onChange={e => settings.change({ model: e.target.value || null })}>
+    <summary aria-label="Side Chat settings" aria-describedby="chat-answer-settings"><span id="chat-answer-settings">Answer model · {modelDisplayName(settings.selected?.name ?? settings.value.model ?? 'Editor default')} · {effortOptions[settings.value.effort].label} effort · {settings.value.fastMode ? 'Fast' : 'Standard'}</span></summary>
+    <div className="chat-model-controls" title="These settings apply to Side Chat answers and are remembered locally.">
+      <label>Answer model<select aria-label="Side Chat answer model" value={settings.value.model ?? ''} disabled={props.blocked || settings.loading} onChange={e => settings.change({ model: e.target.value || null })}>
         <option value="">Editor default</option>
         {settings.value.model && !settings.models?.some(m => m.id === settings.value.model) && <option value={settings.value.model}>{settings.value.model} · saved</option>}
         {settings.models?.filter(m => !m.hidden || m.id === settings.value.model).map(m => <option key={m.id} value={m.id}>{m.name}</option>)}
@@ -88,22 +98,25 @@ export function HelpChatDrawer(props: Props) {
     </details>
     {(settings.error || settings.invalid) && <p className="chat-model-error" role="alert">{settings.invalid || settings.error}</p>}
     <div className="chat-scope"><label>Conversation<select aria-label="Chat conversation" value={paper ? 'paper' : 'editor'} disabled={props.blocked} onChange={e => setEditorOnly(e.target.value === 'editor')}><option value="editor">Editor help · no paper context</option>{props.projectId && <option value="paper">This paper · {props.paperName}</option>}</select></label></div>
-    <Conversation key={conversationKey} {...props} initialDraft={drafts.current.get(conversationKey)} saveDraft={draft => drafts.current.set(conversationKey, draft)} settingsKey={JSON.stringify(settings.value)} capture={isPaper => ({ ...props.capture(isPaper), ...settings.value })} controlsBusy={settings.loading || !!settings.invalid} open={props.open && !placement.collapsed} paper={paper} />
+    <Conversation key={conversationKey} {...props} initialDraft={drafts.current.get(conversationKey)} saveDraft={draft => drafts.current.set(conversationKey, draft)} settingsKey={JSON.stringify(settings.value)} sameEditSettings={(settings.selected?.id ?? settings.value.model) === suggestEditsSettings.model && settings.value.effort === suggestEditsSettings.effort && settings.value.fastMode === suggestEditsSettings.fastMode} capture={isPaper => ({ ...props.capture(isPaper), ...settings.value })} controlsBusy={settings.loading || !!settings.invalid} open={props.open && !placement.collapsed} paper={paper} />
     </div>
     {!placement.collapsed && placement.edges.map(edge => edge === 'se'
       ? <button key={edge} className="chat-resize se" aria-label="Resize Side Chat" title="Drag to resize · Arrow keys resize" {...placement.handlers(edge)} />
       : <div key={edge} className={'chat-resize ' + edge} aria-hidden="true" {...placement.handlers(edge)} />)}
   </aside>;
 }
-function Conversation(props: Omit<Props, 'capture'> & { initialDraft?: ChatDraft; saveDraft(draft: ChatDraft): void; paper: boolean; settingsKey: string; controlsBusy?: boolean; capture(paper: boolean): ReturnType<Props['capture']> & import('../shared/help-chat.ts').ChatPreferences }) {
+function Conversation(props: Omit<Props, 'capture'> & { initialDraft?: ChatDraft; saveDraft(draft: ChatDraft): void; paper: boolean; settingsKey: string; sameEditSettings: boolean; controlsBusy?: boolean; capture(paper: boolean): ReturnType<Props['capture']> & import('../shared/help-chat.ts').ChatPreferences }) {
   const id = props.paper ? props.projectId : null;
   const [state, setState] = useState<ChatState>({ turns: [], notices: [], editorVersion: '' });
   const [message, setMessage] = useState(props.initialDraft?.message ?? ''), [images, setImages] = useState<ChatImage[]>(props.initialDraft?.images ?? []), [expandedImage, setExpandedImage] = useState<ChatImage | null>(null);
   const [discussion, setDiscussion] = useState(props.initialDraft?.discussion), [discussionTitle, setDiscussionTitle] = useState(props.initialDraft?.discussionTitle);
-  const draft = useRef<ChatDraft>({ message, images, discussion, discussionTitle }); draft.current = { message, images, discussion, discussionTitle };
+  const [paper, setPaper] = useState<ChatInput['paper']>(props.initialDraft?.paper ?? (props.paper ? 'draft' : 'none'));
+  const [comment, setComment] = useState(props.initialDraft?.comment ?? props.paper);
+  const [diagnostics, setDiagnostics] = useState(props.initialDraft?.diagnostics ?? false);
+  const [references, setReferences] = useState(props.initialDraft?.references ?? props.paper);
+  const draft = useRef<ChatDraft>({ message, images, discussion, discussionTitle, paper, comment, diagnostics, references });
+  draft.current = { message, images, discussion, discussionTitle, paper, comment, diagnostics, references };
   useEffect(() => () => props.saveDraft(draft.current), []);
-  const [paper, setPaper] = useState<ChatInput['paper']>(props.paper ? 'draft' : 'none');
-  const [comment, setComment] = useState(props.paper), [diagnostics, setDiagnostics] = useState(false), [references, setReferences] = useState(props.paper);
   const [preview, setPreview] = useState<ChatPreview | null>(null), [previewOpen, setPreviewOpen] = useState(false), [working, setWorking] = useState(false), [sending, setSending] = useState(false), [failedLoad, setFailedLoad] = useState(false), [error, setError] = useState(''), [clearConfirm, setClearConfirm] = useState(false);
   const list = useRef<HTMLDivElement>(null), entry = useRef<HTMLTextAreaElement>(null), picker = useRef<HTMLInputElement>(null), alive = useRef(true), operation = useRef(false);
   const composer = useRef<HTMLDivElement>(null);
@@ -245,7 +258,7 @@ function Conversation(props: Omit<Props, 'capture'> & { initialDraft?: ChatDraft
       <label className="chat-message-label" htmlFor={`chat-message-${id ?? 'help'}`}>Your question</label>
       <textarea ref={entry} id={`chat-message-${id ?? 'help'}`} aria-label="Message to Codex Side Chat" maxLength={10000} rows={3} placeholder="Ask about the editor, a proof, or a suggestion…" value={message} disabled={working} onChange={e => changed(() => setMessage(e.target.value))} onKeyDown={e => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); void send(); } }} />
       <input ref={picker} aria-label="Choose chat screenshots" hidden type="file" accept="image/png,image/jpeg" multiple onChange={e => { void attach([...e.target.files ?? []]); e.target.value = ''; }} />
-      <div className="chat-send-actions"><button className="primary" disabled={busy || failedLoad || !message.trim()} title="Send · Command/Ctrl+Enter" onClick={() => void send()}>Ask Codex</button>{props.paper && <button disabled={suggestDisabled} title="Sol · Low effort · Fast. Uses selected text or the current draft. Adds suggestions to Comments as they arrive; you accept or reject them." onClick={() => void send('suggest')}>Suggest edits</button>}<button disabled={busy || images.length >= 3} onClick={() => picker.current?.click()}>Attach screenshot…</button>{sending && <button onClick={() => void window.editor.cancelChat().catch(e => setError(messageOf(e)))}>Stop Side Chat</button>}</div>
+      <div className="chat-send-actions"><button className="primary" disabled={busy || failedLoad || !message.trim()} title="Send · Command/Ctrl+Enter" onClick={() => void send()}>Ask Codex</button>{props.paper && <button disabled={suggestDisabled} aria-label="Suggest edits" aria-describedby={props.sameEditSettings ? undefined : 'chat-edit-settings'} title="Sol · Low effort · Fast. Uses selected text or the current draft. Adds suggestions to Comments as they arrive; you accept or reject them." onClick={() => void send('suggest')}>Suggest edits{!props.sameEditSettings && <small id="chat-edit-settings">Sol · Low · Fast</small>}</button>}<button disabled={busy || images.length >= 3} onClick={() => picker.current?.click()}>Attach screenshot…</button>{sending && <button onClick={() => void window.editor.cancelChat().catch(e => setError(messageOf(e)))}>Stop Side Chat</button>}</div>
       {working && <p role="status">{sending ? props.status : 'Preparing chat context…'}</p>}
       {props.blocked && !sending && <p className="muted">Wait for the current file or Side Chat operation before sending.</p>}
       {error && <p className="error" role="alert">{error}</p>}

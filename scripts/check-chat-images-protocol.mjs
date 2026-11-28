@@ -15,7 +15,7 @@ if(process.argv[2]==='--worker'){
   const [directory,binary,imagePath]=process.argv.slice(3);
   const {CodexClient}=await import('../src/main/codex-client.ts');
   const {chatOutputSchema,chatAnswerSchema}=await import('../src/shared/help-chat.ts');
-  const client=new CodexClient(directory,binary),children=[];
+  const client=new CodexClient(directory,binary, undefined, undefined, process.env.CODEX_HOME),children=[];
   const send=client.send.bind(client);
   client.send=envelope=>{const child=client.child;if(child&&!children.some(p=>p.pid===child.pid)){const record={pid:child.pid,closed:false};children.push(record);child.once('close',(code,signal)=>Object.assign(record,{closed:true,code,signal}));}return send(envelope);};
   const timeout=setTimeout(()=>void client.cancel(),60000);

@@ -1,3 +1,4 @@
+import { editorWindowProbe } from './editor-window-probe.mjs';
 // Synthetic files and isolated Electron profile; native UI, real IPC and storage.
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -31,23 +32,27 @@ const injection = `
 const probe={file:${JSON.stringify(legacy)},target:${JSON.stringify(converted)},cancelSave:false,requests:[]};
 dialog.showOpenDialog=async()=>({canceled:false,filePaths:[probe.file]});
 dialog.showSaveDialog=async()=>({canceled:probe.cancelSave,filePath:probe.target});
-CodexClient.prototype.listModels=async()=>[{id:'gpt-6.1-sol',name:'GPT-6.1 Sol',isDefault:true,efforts:['low','medium','high','xhigh','max','ultra'],fast:true,images:true}];
+CodexClient.prototype.listModels=async()=>[{id:'gpt-6.2-sol',name:'GPT-6.2 Sol',isDefault:true,efforts:['low','medium','high','xhigh','max','ultra'],fast:true,images:true}];
 codex.client.run=async(prompt,schema,progress,effort,fast,reader,options)=>{if(options?.conversation)await options.conversation.onThread('synthetic-review');probe.requests.push(JSON.parse(prompt));return {comments:[]};};
 probe.current=()=>projects.current;
 probe.saved=async()=>{try{return JSON.parse(await fs.readFile(path.join(await projects.stateDirectory(projects.current.id),'recovery/session.json'),'utf8'));}catch(e){if(e.code==='ENOENT')return {review:{comments:[]}};throw e;}};
 globalThis.__workflowProbe=probe;`;
 await build({ entryPoints: [path.join(repo, 'src/main/index.ts')], outfile: path.join(copy, 'dist/main.cjs'), bundle: true, platform: 'node', format: 'cjs', target: 'node22', external: ['electron'],
-  plugins: [{ name: 'workflow-probe', setup(b) { b.onLoad({ filter: /src\/main\/index\.ts$/ }, async a => ({ contents: await fs.readFile(a.path, 'utf8') + '\n' + injection, loader: 'ts' })); } }] });
+  plugins: [editorWindowProbe('\n' + injection)] });
 const accessor = await build({ stdin: { contents: "import {EditorView} from '@codemirror/view';const view=()=>EditorView.findFromDOM(document.querySelector('.source-pane .cm-content'));window.readSource=()=>view().state.doc.toString();window.appendSource=text=>view().dispatch({changes:{from:view().state.doc.length,insert:text},userEvent:'input'});", resolveDir: repo }, bundle: true, write: false, format: 'iife', platform: 'browser' });
 const result = { runDirectory: root, synthetic: true, liveCodex: false, checks: [], rendererErrors: [], processes: [] };
 let app, page;
 const button = name => page.getByRole('button', { name, exact: true }).first();
+const menuCommand = (menu, label) => app.evaluate(({ Menu, BrowserWindow }, [menu, label]) => {
+  const item = Menu.getApplicationMenu().items.find(i => i.label === menu).submenu.items.find(i => i.label === label);
+  item.click(item, BrowserWindow.getAllWindows()[0], {});
+}, [menu, label]);
 const poll = async (fn, label) => { const end = Date.now() + 25000; while (Date.now() < end) { if (await fn()) return; await new Promise(resolve => setTimeout(resolve, 80)); } throw new Error('Timed out: ' + label); };
 const shot = name => page.screenshot({ path: path.join(evidence, name + '.png') });
 const setFile = file => app.evaluate((_, file) => { globalThis.__workflowProbe.file = file; }, file);
 const openFile = async file => { await setFile(file); await button('Actions ▾').click(); await button('Open paper…').click(); };
 const loadAccessor = async () => { await page.locator('.source-pane .cm-content').waitFor(); await page.evaluate(accessor.outputFiles[0].text); };
-const closeProject = async () => { await button('Actions ▾').click(); await button('Close project').click(); await button('Close and keep data').click(); await button('Open a LaTeX or text file').waitFor(); };
+const closeProject = async () => { await button('Actions ▾').click(); await button('Close project').click(); await button(/^Close (and keep data|with recovery copy)$/).click(); await button('Open a LaTeX or text file').waitFor(); };
 const saved = () => app.evaluate(() => globalThis.__workflowProbe.saved());
 try {
   app = await _electron.launch({ executablePath: require('electron'), args: [copy], cwd: repo, env: { ...process.env, MODERN_EDITOR_RUNTIME_DIR: runtime }, chromiumSandbox: true, timeout: 25000 });
@@ -69,6 +74,37 @@ try {
   await button('Save UTF-8 copy and open…').click(); await loadAccessor(); assert.equal(await page.evaluate(() => window.readSource()), wording.replaceAll('\r\n', '\n'));
   assert.equal(await fs.readFile(converted, 'utf8'), wording); assert.deepEqual(await fs.readFile(legacy), windows);
   result.checks.push('Ambiguous encoding preview, changed encoding, Save As cancellation, overwrite refusal and exact UTF-8 copy; original bytes preserved.');
+  const sourceField = page.getByLabel('Document source', { exact: true });
+  await sourceField.focus(); await menuCommand('File', 'Save');
+  await page.locator('footer .routine-status[title="Saved"]').waitFor();
+  assert(await sourceField.evaluate(el => el === document.activeElement));
+  await page.keyboard.type('x');
+  assert.equal((await page.evaluate(() => window.readSource())).length, wording.replaceAll('\r\n', '\n').length + 1);
+  await menuCommand('Edit', 'Undo');
+  await poll(() => page.evaluate(() => window.readSource()).then(text => text === wording.replaceAll('\r\n', '\n')), 'Undo following typing');
+  result.checks.push('Typing immediately after File > Save reaches the source and remains undoable.');
+  const reviewForm = page.getByRole('dialog', { name: 'Request Codex review' });
+  for (const opener of [page.locator('.unified-toolbar button[aria-label="Review with Codex"]'), page.locator('.empty-comments button')]) {
+    await opener.focus(); await page.keyboard.press('Enter');
+    const template = reviewForm.getByLabel('Review template');
+    await poll(() => template.evaluate(el => el === document.activeElement), 'Review receives focus');
+    await page.keyboard.press('Tab');
+    assert(await reviewForm.getByLabel('Instructions for this review').evaluate(el => el === document.activeElement));
+    await reviewForm.getByRole('button', { name: 'More options' }).click();
+    const inspect = reviewForm.getByRole('button', { name: 'Inspect request' });
+    await inspect.focus(); await page.keyboard.press('Enter');
+    const preview = page.getByRole('dialog', { name: 'Codex context preview' });
+    await preview.waitFor();
+    for (const key of ['Tab', 'Tab', 'Shift+Tab', 'Shift+Tab']) {
+      await page.keyboard.press(key);
+      assert(await preview.evaluate(el => el.contains(document.activeElement)));
+    }
+    await page.keyboard.press('Escape'); await preview.waitFor({ state: 'hidden' });
+    assert(await inspect.evaluate(el => el === document.activeElement));
+    await page.keyboard.press('Escape'); assert(!await reviewForm.isVisible());
+    assert(await opener.evaluate(el => el === document.activeElement));
+  }
+  result.checks.push('Review takes keyboard focus from either opener, reaches the instructions and returns focus to that opener on Escape.');
 
   await openFile(latex); await loadAccessor(); assert((await button('Accept options').boundingBox()).width <= 36, 'Split arrow stays compact'); await button('Accept options').click();
   assert(await page.getByRole('menuitem', { name: 'Accept & compile', exact: true }).isVisible()); await page.keyboard.press('Escape');
@@ -102,6 +138,24 @@ try {
   await button('Review with Codex').click(); await button('Add material options').click(); await page.getByRole('menuitem', { name: /^Attach files/ }).click();
   await page.locator('.paste-saved').getByRole('button', { name: 'Turn into comments…' }).click();
   await page.getByRole('button', { name: 'Prepare items', exact: true }).waitFor(); await shot('05-feedback-route');
+  const feedbackPanel = page.getByRole('dialog', { name: 'Import outside feedback' });
+  await feedbackPanel.getByLabel('Feedback context').selectOption('');
+  const feedbackField = feedbackPanel.getByLabel('Outside feedback text');
+  await feedbackField.focus(); await page.keyboard.type('A short note.');
+  await menuCommand('Edit', 'Undo'); assert.notEqual(await feedbackField.inputValue(), 'A short note.');
+  await menuCommand('Edit', 'Redo'); assert.equal(await feedbackField.inputValue(), 'A short note.');
+  await feedbackField.fill('A green square.');
+  await feedbackField.evaluate(field => {
+    field.focus(); field.setSelectionRange(2, 7);
+    const clipboardData = new DataTransfer(); clipboardData.setData('text/plain', 'blue');
+    // A synthetic paste has no browser default. Exercise native textarea
+    // insertion when the application leaves the event to Chromium.
+    if (field.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData }))) {
+      if (!document.execCommand('insertText', false, 'blue')) throw Error('Text insertion failed');
+    }
+  });
+  await page.keyboard.type('!'); assert.equal(await feedbackField.inputValue(), 'A blue! square.');
+  assert.equal(await page.evaluate(() => window.readSource()), source);
   await page.keyboard.press('Escape');
   result.checks.push('Long-paste draft retained, visible Save/Back at 1100×760, truthful save status, review afterward and saved-feedback conversion entry. Review reply controlled; no live model call.');
 

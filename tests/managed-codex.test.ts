@@ -63,6 +63,8 @@ test('managed settings relocate with a new checkout while custom executable and 
   assert.equal(loaded.settings.codexModel, 'gpt-6-sol');
   assert.deepEqual(JSON.parse(await fs.readFile(f.service.file, 'utf8')), managed, 'load must not overwrite saved state');
   assert.equal(newService.resolve({ ...managed, codexPath: '/injected/custom/path' }).codexPath, managedCodexLocation(moved).path);
+  await assert.rejects(f.service.save({ ...managed, codexSource: 'custom' }), /Use Choose/);
+  await f.service.choose('codex', async () => managed.codexPath);
   await f.service.save({ ...managed, codexSource: 'custom' });
   assert.equal((await newService.load()).settings.codexPath, managed.codexPath);
 });

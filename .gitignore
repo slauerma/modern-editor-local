@@ -25,8 +25,11 @@
 !/scripts/
 /scripts/*
 !/scripts/build.mjs
+!/scripts/editor-window-probe.mjs
+!/scripts/check-paper-windows.mjs
 !/scripts/codex.mjs
 !/scripts/check-managed-codex.mjs
+!/scripts/check-executable-authority.mjs
 !/scripts/copy-build-assets.mjs
 !/scripts/copy-build-assets.d.mts
 !/scripts/generate-compile-fixtures.mjs
@@ -40,6 +43,7 @@
 !/scripts/check-everyday-workflows.mjs
 !/scripts/check-project-folder-access.mjs
 !/scripts/check-review-continuity.mjs
+!/scripts/check-review-storage.mjs
 !/scripts/check-comparison-versions.mjs
 !/scripts/check-swp-compilation.mjs
 !/scripts/check-pdf-review.mjs
@@ -63,6 +67,7 @@
 **/node_modules/
 **/.modern-editor/
 **/.runtime/
+**/codex-home/
 **/debugging/
 **/usage/requests.json
 **/.test-runs/

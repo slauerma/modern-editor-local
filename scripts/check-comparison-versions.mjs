@@ -1,3 +1,4 @@
+import { editorWindowProbe } from './editor-window-probe.mjs';
 // Isolated desktop/profile and synthetic documents. Real paste, IPC and storage;
 // controlled model replies. Does not open the author's paper or normal profile.
 import fs from 'node:fs/promises';
@@ -20,13 +21,13 @@ const injection = [
   'const comparisonProbe={file:null,id:null,requests:0};',
   'dialog.showOpenDialog=async()=>({canceled:false,filePaths:[comparisonProbe.file]});',
   'const openOriginal=projects.open.bind(projects);projects.open=async(...args)=>{const p=await openOriginal(...args);comparisonProbe.id=p.id;return p;};',
-  "CodexClient.prototype.listModels=async()=>[{id:'gpt-6.1-sol',name:'GPT-6.1 Sol',isDefault:true,efforts:['low','medium','high','xhigh','max','ultra'],fast:true,images:true}];",
+  "CodexClient.prototype.listModels=async()=>[{id:'gpt-6.2-sol',name:'GPT-6.2 Sol',isDefault:true,efforts:['low','medium','high','xhigh','max','ultra'],fast:true,images:true}];",
   "codex.run=async()=>{comparisonProbe.requests++;return {comments:[]};};",
   'comparisonProbe.state=()=>projects.comparisonVersions(comparisonProbe.id);',
   'globalThis.__comparisonVersionsProbe=comparisonProbe;'
 ].join('\n');
 await build({ entryPoints: [path.join(repo, 'src/main/index.ts')], outfile: path.join(copy, 'dist/main.cjs'), bundle: true, platform: 'node', format: 'cjs', target: 'node22', external: ['electron'],
-  plugins: [{ name: 'comparison-probe', setup(b) { b.onLoad({ filter: /src\/main\/index\.ts$/ }, async a => ({ contents: await fs.readFile(a.path, 'utf8') + '\n' + injection, loader: 'ts' })); } }] });
+  plugins: [editorWindowProbe('\n' + injection)] });
 const accessor = await build({ stdin: { contents: "import {EditorView} from '@codemirror/view';import {undoDepth} from '@codemirror/commands';const view=()=>EditorView.findFromDOM(document.querySelector('.source-pane .cm-content'));window.readSource=()=>({text:view().state.doc.toString(),undo:undoDepth(view().state)});", resolveDir: repo }, bundle: true, write: false, format: 'iife', platform: 'browser' });
 const file = path.join(root, 'report.txt');
 await fs.writeFile(file, '');

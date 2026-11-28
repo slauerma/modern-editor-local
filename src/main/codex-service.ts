@@ -9,12 +9,14 @@ import { preambleContext } from '../shared/fragment-preamble.ts';
 import { adoptComment, captureContext } from '../shared/review.ts';
 import { atomicWrite, digest, privateDirectory, writeJSON } from './files.ts';
 import type { ProjectService } from './project-service.ts';
+import { codexHome } from './codex-home.ts';
 import { CodexClient, InvalidCodexResponse, type CodexRunOptions } from './codex-client.ts';
 import { ReviewResults } from './review-results.ts';
 import { ReviewPublisher } from './review-publisher.ts';
 import { ReviewConversations } from './review-conversations.ts';
+import { reviewSections, sectionDraftSchema, type SectionDraft } from '../shared/section-review.ts';
 import type { ReviewMode } from '../shared/review-conversation.ts';
-import { reviewContext, replyContext } from '../shared/codex-context.ts';
+import { reviewContext, replyContext, quickPassage } from '../shared/codex-context.ts';
 import type { Effort } from '../shared/contracts.ts';
 import { FeedbackStore } from './feedback-store.ts';
 import { feedbackContext, feedbackRequestSchema, type FeedbackRequest, type FeedbackRecord } from '../shared/feedback.ts';
@@ -55,7 +57,7 @@ export class CodexService {
   private feedbackRunning = false;
   cancel() { this.generation++; return this.client.cancel(); }
   cancelAnchorRepair() { this.anchorGeneration++; return this.anchorClient.cancel(); }
-  constructor(projects: ProjectService, directory: string, attachments?: AttachmentService, referenceFolders?: ReferenceService) { this.projects = projects; this.client = new CodexClient(directory); this.anchorClient = new CodexClient(path.join(directory, 'anchors')); this.results = new ReviewResults(projects); this.feedback = new FeedbackStore(projects); this.conversations = new ReviewConversations(projects, path.join(path.dirname(directory), 'review-conversations')); this.attachments = attachments; this.referenceFolders = referenceFolders; }
+  constructor(projects: ProjectService, directory: string, attachments?: AttachmentService, referenceFolders?: ReferenceService) { this.projects = projects; this.client = new CodexClient(directory, undefined, undefined, undefined, codexHome(path.dirname(directory))); this.anchorClient = new CodexClient(path.join(directory, 'anchors'), undefined, undefined, undefined, codexHome(path.dirname(directory))); this.results = new ReviewResults(projects); this.feedback = new FeedbackStore(projects); this.conversations = new ReviewConversations(projects, path.join(path.dirname(directory), 'review-conversations')); this.attachments = attachments; this.referenceFolders = referenceFolders; }
   private async references(projectId: string, id?: string) {
     if (!id) return undefined;
     if (!this.attachments) throw new Error('Local reference support is unavailable.');
@@ -67,7 +69,34 @@ export class CodexService {
     return pending;
   }
   async settle() { while (this.active.size) await Promise.allSettled([...this.active]); }
-  review(request: ReviewRequest, progress: (message: string) => void, delivered: () => void = () => {}) { return this.track(() => this.reviewOperation(request, progress, delivered)); }
+  async beginSectionReview(projectId: string, draft: SectionDraft) {
+    const checked = sectionDraftSchema.parse(draft);
+    reviewSections(checked.text);
+    const owner = await this.conversations.prepareSections(projectId, checked.conversationMode, checked.instructions);
+    return this.projects.beginSectionReview(projectId, checked, owner);
+  }
+  async savedSectionReview(projectId: string) {
+    const saved = await this.projects.savedSectionReview(projectId);
+    if (!saved) return null;
+    if (!saved.conversationId) return { ...saved, resumeProblem: 'This older checkpoint did not record its review conversation.' };
+    try { await this.conversations.sectionOwner(projectId, saved.conversationId); return saved; }
+    catch { return { ...saved, resumeProblem: 'The original review conversation cannot be verified for this paper.' }; }
+  }
+  async freshSectionReview(projectId: string, runId: string) {
+    const saved = await this.savedSectionReview(projectId);
+    if (!saved || saved.id !== runId || !saved.resumeProblem) throw new Error('Section progress changed. Reopen Review to see the saved draft.');
+    const owner = await this.conversations.prepareSections(projectId, 'fresh', saved.instructions);
+    return this.projects.rebindSectionReview(projectId, runId, owner);
+  }
+  review(request: ReviewRequest, progress: (message: string) => void, delivered: () => void = () => {}) { return this.track(async () => {
+    const generation = this.generation;
+    const section = request.sectionRunId ? await this.projects.sectionForRequest(request.projectId, request.sectionRunId, request.text, request.from, request.to) : null;
+    if (generation !== this.generation) throw new Error('Codex request cancelled before sending.');
+    const checked = section ? { ...request, instructions: section.instructions, localEditsOnly: section.localEditsOnly } : request;
+    const comments = await this.reviewOperation(checked, progress, delivered, section?.conversationId);
+    if (section) await this.projects.finishSection(request.projectId, section);
+    return comments;
+  }); }
   reply(request: ReplyRequest, progress: (message: string) => void) { return this.track(() => this.replyOperation(request, progress)); }
   repairAnchors(request: AnchorRepairRequest, progress: (message: string) => void) { return this.track(async (): Promise<AnchorRepairResult> => {
     const parsed = anchorRepairRequestSchema.parse(request), generation = this.anchorGeneration;
@@ -167,31 +196,28 @@ export class CodexService {
       throw error;
     }
   }
-  private async run(projectId: string, prompt: string, schema: unknown, progress: (message: string) => void, effort?: Effort, generation = this.generation, reading?: { text: string; kind: 'review' | 'reply'; documents: ContextDocument[]; localOnly?: boolean }, options: CodexRunOptions & { fastMode?: boolean; reviewMode?: ReviewMode; publisher?: ReviewPublisher } = {}) {
+  private async run(projectId: string, prompt: string, schema: unknown, progress: (message: string) => void, effort?: Effort, generation = this.generation, reading?: { text: string; kind: 'review' | 'reply'; documents: ContextDocument[]; localOnly?: boolean; omitDraft?: boolean }, options: CodexRunOptions & { fastMode?: boolean; reviewMode?: ReviewMode; publisher?: ReviewPublisher; finishResponse?: (raw: unknown) => Promise<unknown> } = {}, sectionConversationId?: string) {
+    const { fastMode, reviewMode, publisher, finishResponse, ...modelOptions } = options;
     let session: ReferenceSession | undefined, managedSession = false, complete = false;
     try {
       if (generation !== this.generation) throw new Error('Codex request cancelled before sending.');
       if (reading) {
         managedSession = !!this.referenceFolders && !reading.localOnly;
         session = managedSession ? await this.referenceFolders!.begin(projectId, reading.text, reading.kind, progress) : draftOnlySession(this.projects.get(projectId).path, reading.text, reading.kind, progress);
+        if (reading.omitDraft) session.omitDraft();
         session.addDocuments(reading.documents);
       }
       if (generation !== this.generation) throw new Error('Codex request cancelled before sending.');
       if (session) prompt = JSON.stringify({ ...JSON.parse(prompt), availableReferences: session.context() });
       const p = this.projects.get(projectId);
       const continueDiscussion = reading?.kind === 'reply' && !reading.localOnly && await this.conversations.current(projectId);
-      const mode = options.reviewMode ?? (continueDiscussion ? 'continue' : undefined);
-      const invoke = async (text: string, reader = session as import('./reference-service.ts').CodexReader | undefined, extra = options) => {
+      const mode = reviewMode ?? (continueDiscussion ? 'continue' : undefined);
+      const invoke = async (text: string, reader = session as import('./reference-service.ts').CodexReader | undefined, extra = modelOptions) => {
         if (generation !== this.generation) throw new Error('Codex request cancelled before sending.');
-        const result = await this.client.run(text, schema, progress, effort ?? p.effort, options.fastMode ?? p.fastMode,
-          options.publisher ? options.publisher.reader(schema, reader) : reader, extra);
-        if (!options.publisher) return result;
-        try { return { comments: await options.publisher.finish(result) }; }
-        catch (error) {
-          const reviews = await privateDirectory(await this.projects.stateDirectory(p.id), 'reviews');
-          await writeJSON(path.join(reviews, `rejected-${randomUUID()}.json`), { rootFile: p.name, sourceHash: digest(reading!.text), response: result });
-          throw error;
-        }
+        const result = await this.client.run(text, schema, progress, effort ?? p.effort, fastMode ?? p.fastMode,
+          publisher ? publisher.reader(schema, reader) : reader, { ...(reading ? { model: p.reviewModel } : {}), ...extra });
+        // History records a completed turn only after the editor accepts and retains its answer.
+        return finishResponse ? finishResponse(result) : result;
       };
       const result = mode && reading ? await this.conversations.run(projectId, mode, {
         kind: reading.kind === 'review' ? 'review' : 'discussion', sourceHash: digest(reading.text), originRequestId: options.requestId,
@@ -199,14 +225,14 @@ export class CodexService {
       }, async conversation => {
         const current = JSON.stringify({ ...JSON.parse(prompt), reviewConversation: conversation.context });
         await conversation.prompt(current);
-        return invoke(current, conversation.reader(session), { ...options, conversation: conversation.options });
-      }, () => generation !== this.generation) : await invoke(prompt);
+        return invoke(current, conversation.reader(session), { ...modelOptions, conversation: conversation.options });
+      }, () => generation !== this.generation, sectionConversationId) : await invoke(prompt);
       complete = true; return result;
     }
     catch (error) {
       if (error instanceof InvalidCodexResponse) {
-        if (options.publisher) error.message = 'Codex did not return a valid structured review. ' + (options.publisher.publishedCount
-          ? `${options.publisher.publishedCount} earlier suggestions were saved; check Comments or Waiting Codex results. Edits you already accepted are preserved.`
+        if (reviewMode) error.message = 'Codex did not return a valid structured review. ' + (publisher?.publishedCount
+          ? `${publisher.publishedCount} earlier suggestions were saved; check Comments or Waiting Codex results. Edits you already accepted are preserved.`
           : 'No suggestions from this request were saved. Your current draft is preserved.');
         const p = this.projects.get(projectId);
         const home = await this.projects.stateDirectory(p.id), reviews = await privateDirectory(home, 'reviews');
@@ -215,7 +241,7 @@ export class CodexService {
       throw error;
     } finally { if (session) { if (managedSession) await this.referenceFolders!.finish(session, complete); else await session.cancel(); } }
   }
-  private async reviewOperation(request: ReviewRequest, progress: (message: string) => void, delivered: () => void): Promise<Comment[]> {
+  private async reviewOperation(request: ReviewRequest, progress: (message: string) => void, delivered: () => void, sectionConversationId?: string): Promise<Comment[]> {
     const originRequestId = request.requestId ?? randomUUID(), startedAt = performance.now();
     const generation = this.generation;
     const p = this.projects.get(request.projectId);
@@ -231,19 +257,32 @@ export class CodexService {
     const references = await this.references(p.id, request.attachmentPreviewId);
     const documents = [...paperContextDocuments(paperInstructions, { ...(editPreferences ?? defaultEditPreferences()), localEditsOnly: request.localEditsOnly ?? editPreferences?.localEditsOnly ?? true }, p.review.comments), ...selectedContextDocument(references), ...(changed ? [changed.document] : [])];
     const prompt = JSON.stringify(reviewContext(request, paperInstructions, references, editPreferences, p.review.comments));
+    const previous = request.reassessCommentId ? p.review.comments.find(c => c.id === request.reassessCommentId && c.decision === 'open') : undefined;
+    if (request.reassessCommentId && (!previous || !passage.trim())) throw new Error('Select the rewritten passage and an open comment to review again.');
+    if (previous) documents.push({ id: 'original-concern', name: 'original-concern.md', text: [
+      previous.title, previous.explanation, 'Earlier passage', quotedText(previous.original),
+      ...previous.messages.map(m => m.role + ' · ' + m.text)
+    ].join('\n\n').slice(0, 100000) });
     await this.projects.captureReviewVersion(p.id, text);
-    const home = await this.projects.stateDirectory(p.id), reviews = await privateDirectory(home, 'reviews');
     const publisher = new ReviewPublisher(text, from, to, async (comments, final) => {
       const createdAt = new Date().toISOString();
-      await writeJSON(path.join(reviews, `codex-${randomUUID()}.json`), { schemaVersion: 1, rootFile: p.name, sourceHash: digest(text), activeId: comments[0]?.id ?? null, comments, updatedAt: createdAt });
-      await this.results.retain(p.id, { schemaVersion: 1, id: final ? originRequestId : randomUUID(), originRequestId, kind: 'review', rootFile: p.name, sourceHash: digest(text), comments, createdAt, autoAddComments: request.autoAddComments });
+      await this.results.retainReview(p.id, { schemaVersion: 1, id: final ? originRequestId : randomUUID(), originRequestId, kind: 'review', rootFile: p.name, sourceHash: digest(text), comments, createdAt, autoAddComments: request.autoAddComments,
+        ...(previous ? { reassessment: { commentId: previous.id, original: previous.original } } : {}) });
       try { this.client.usageComments?.(originRequestId, comments.length); } catch { /* Timing is optional. */ }
       // Notification is advisory: the saved inbox remains the source of truth.
       try { delivered(); } catch { /* A closed window can retrieve it later. */ }
-    }, () => generation === this.generation, undefined, changed?.ranges);
+    }, () => generation === this.generation, undefined, previous ? [{ from, to }] : changed?.ranges, request.sectionRunId);
+    const finishResponse = async (raw: unknown) => {
+      try { return { comments: await publisher.finish(raw, !!previous) }; }
+      catch (error) {
+        const reviews = await privateDirectory(await this.projects.stateDirectory(p.id), 'reviews');
+        await writeJSON(path.join(reviews, `rejected-${randomUUID()}.json`), { rootFile: p.name, sourceHash: digest(text), response: raw });
+        throw error;
+      }
+    };
     let outcome: 'complete' | 'failed' | 'stopped' = 'failed';
     try {
-      const response = await this.run(p.id, prompt, reviewOutputSchema, progress, undefined, generation, { text, kind: 'review', documents }, { reviewMode: request.conversationMode ?? 'continue', publisher, requestId: originRequestId, startedAt, commentDelivery: true });
+      const response = await this.run(p.id, prompt, reviewOutputSchema, progress, undefined, generation, { text, kind: 'review', documents }, { reviewMode: request.conversationMode ?? 'continue', publisher: previous ? undefined : publisher, finishResponse, requestId: originRequestId, startedAt, commentDelivery: true }, sectionConversationId);
       outcome = 'complete';
       return (response as { comments: Comment[] }).comments;
     } catch (error) { outcome = generation !== this.generation ? 'stopped' : 'failed'; throw error; }
@@ -257,20 +296,25 @@ export class CodexService {
     const action = request.action ?? (request.deeper ? 'reconsider' : 'standard'), quickAlternative = action === 'quick-alternative', quick = action === 'quick' || quickAlternative, alternatives = action === 'alternatives' || quickAlternative;
     const references = quick ? undefined : await this.references(p.id, request.attachmentPreviewId);
     const prompt = JSON.stringify(replyContext({ ...request, action }, paperInstructions, references, editPreferences));
-    const documents = [...paperContextDocuments(paperInstructions, editPreferences, p.review.comments), ...selectedContextDocument(references),
+    const materials = quick ? [{ id: 'nearby-passage', name: 'nearby-passage.txt', text: quickPassage(request).text }] : [...paperContextDocuments(paperInstructions, editPreferences, p.review.comments), ...selectedContextDocument(references)];
+    const documents = [...materials,
       { id: 'comment-discussion', name: 'comment-discussion.md', text: '# Comment discussion\n\nEarlier wording is historical, not evidence of acceptance.\n\n' + c.messages.map(m => `## ${m.role === 'user' ? 'Author' : 'Codex'} · ${m.createdAt}\n\n${m.text}${m.proposal ? '\n\nProposed replacement:\n' + quotedText(m.proposal.replacement ?? 'No replacement.') : ''}`).join('\n\n') }];
     const effort = quick ? 'low' : alternatives ? 'medium' : action === 'reconsider' ? reconsiderEffort(p.effort) : undefined;
-    const response = await this.run(p.id, prompt, quickAlternative ? quickAlternativeOutputSchema : quick ? quickReplyOutputSchema : alternatives ? alternativesOutputSchema : replyOutputSchema, progress, effort, generation,
-      { text: request.text, kind: 'reply', documents, localOnly: quick }, { purpose: 'discussion', ...(quick || alternatives ? { model: editorialModel, fastMode: false } : {}) });
-    // Retain the answer even if its schema or the current discussion limit rejects it.
-    const home = await this.projects.stateDirectory(p.id), reviews = await privateDirectory(home, 'reviews');
-    await writeJSON(path.join(reviews, `reply-${randomUUID()}.json`), { rootFile: p.name, sourceHash: digest(request.text), commentId: c.id, response, createdAt: new Date().toISOString() });
-    const answer = replySchema.parse(response);
-    if ((quick || alternatives) && (answer.replacement !== null || answer.packages.length) || quick && !quickAlternative && answer.alternatives?.length) throw new Error('This answer did not respect the explanation-only contract. It was retained for inspection but not added.');
-    if (quickAlternative && (answer.alternatives?.length ?? 0) > 1) throw new Error('Quick alternative returned more than one option. The answer was retained for inspection.');
-    if (alternatives && !answer.alternatives) throw new Error('The alternatives response was incomplete. It was retained for inspection.');
-    await this.results.retain(p.id, { schemaVersion: 1, id: request.requestId ?? randomUUID(), kind: 'reply', rootFile: p.name, sourceHash: digest(request.text), commentId: c.id, original: c.original, answer, createdAt: new Date().toISOString() });
-    return answer;
+    const requestId = request.requestId ?? randomUUID();
+    const finishResponse = async (response: unknown) => {
+      // Keep the original response available for inspection even when validation fails.
+      const reviews = await privateDirectory(await this.projects.stateDirectory(p.id), 'reviews');
+      const sourceHash = digest(request.text), createdAt = new Date().toISOString();
+      await writeJSON(path.join(reviews, `reply-${randomUUID()}.json`), { rootFile: p.name, sourceHash, commentId: c.id, response, createdAt });
+      const answer = replySchema.parse(response);
+      if ((quick || alternatives) && (answer.replacement !== null || answer.packages.length) || quick && !quickAlternative && answer.alternatives?.length) throw new Error('This answer did not respect the explanation-only contract. It was retained for inspection but not added.');
+      if (quickAlternative && (answer.alternatives?.length ?? 0) > 1) throw new Error('Quick alternative returned more than one option. The answer was retained for inspection.');
+      if (alternatives && !answer.alternatives) throw new Error('The alternatives response was incomplete. It was retained for inspection.');
+      await this.results.retain(p.id, { schemaVersion: 1, id: requestId, kind: 'reply', rootFile: p.name, sourceHash, commentId: c.id, original: c.original, answer, createdAt });
+      return answer;
+    };
+    return await this.run(p.id, prompt, quickAlternative ? quickAlternativeOutputSchema : quick ? quickReplyOutputSchema : alternatives ? alternativesOutputSchema : replyOutputSchema, progress, effort, generation,
+      { text: quick ? '' : request.text, kind: 'reply', documents, localOnly: quick, omitDraft: quick }, { purpose: 'discussion', requestId, finishResponse, ...(quick || alternatives ? { model: editorialModel, fastMode: false } : {}) }) as CodexReply;
   }
   private async preambleOperation(request: PreambleRequest, progress: (message: string) => void): Promise<PreambleProposal> {
     const generation = this.generation;

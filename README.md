@@ -4,13 +4,14 @@ A local desktop editor for LaTeX source, compiled PDF reading, and Codex-assiste
 
 [Watch the overview, Changes PDF and 45-second Beamer demonstrations](demo/README.md).
 
-**Version 1.8.0.** Help, Settings and the native About window show the editor version. See the [changelog](CHANGELOG.md) for this release's features.
+**Version 1.9.0** lets you review two papers side by side, ask for a fresh opinion on a rewritten passage, and complete LaTeX references as you type. [Changelog](CHANGELOG.md#190--paper-windows-and-review-continuity)
 
 This is a personal project, kept lean for individual use. **macOS is the currently validated platform. Windows is not yet supported.** The repository contains development source; there is no packaged application or installer.
 
 ## Start here
 
 - [Install and run on a Mac](docs/SETUP.md): repository access, prerequisites, executable paths, first launch, and safe updates.
+- [Work on two papers](docs/USER_GUIDE.md#work-on-two-papers). Choose **File → New paper window** (Command+Shift+N). Each paper has its own review, model choice and Stop button. Opening the same paper again brings its window forward.
 - [User guide and shortcuts](docs/USER_GUIDE.md): review a paper, accept or discuss suggestions, follow comments in the PDF, and compare versions.
 - [Continue a review](docs/USER_GUIDE.md#continue-or-start-a-fresh-review): keep one ongoing paper conversation, or start fresh while retaining saved instructions and author decisions.
 - [Choose review purpose and scope](docs/USER_GUIDE.md#ask-for-the-review-you-need): language, technical consistency or slides; review revisions since a selected version.
@@ -26,16 +27,17 @@ These Markdown guides can be read locally without an account or internet connect
 
 Open a `.tex` or `.txt` file, import prepared comments or request a review, then inspect each suggestion before applying it. **Accept** changes the working draft; **Save** writes the source file. Previewing or exporting a proposal does not accept it. Reopen recent work from **Continue a project…** or the filename arrow. **Review → Paste material** attaches background notes or external feedback. Common older text encodings open through a warning and preview that saves a separate UTF-8 copy; see the [user guide](docs/USER_GUIDE.md#first-session).
 
-- **Source and comments:** read a contextual inline diff, switch to clean wording, edit or discuss a suggestion, and choose among saved alternatives. Text fragments have a live text diff; complete LaTeX papers also have a compiled PDF.
+- **Source and comments.** Compare proposed wording, edit it, or discuss it before accepting. If you rewrite a passage and its comment loses its anchor, select the new wording and choose **Review this passage again**. You can revisit the earlier comment in History. [Working with changed passages](docs/USER_GUIDE.md#repair-comment-anchors)
 - **Comparison versions:** keep the original text pasted into an empty draft and the full draft before each review. Choose a reference directly in Text diff or Changes PDF, using its name, date and text excerpt. The selected reference stays fixed through Save and reopening. [Comparing versions](docs/USER_GUIDE.md#compare-with-an-original-or-saved-version).
 - **Early comments:** **Show suggestions while reviewing** (under Review’s **More options**) adds saved batches while Codex continues reviewing. Turn it off to collect advice in Waiting Codex results; Stop keeps comments already received.
 - **Review history:** read saved instructions and answers, then use **Use these instructions again** to prepare a new request. Stopped or failed reviews report retained suggestions and waiting results; retrying delivery does not call Codex again.
-- **Review controls and usage:** new reviews use GPT-6.1 Sol, Extra high effort and Fast speed; existing saved choices stay intact. Choose model, effort and speed together in Review; refresh the catalog and inspect replacement notices without changing your saved choice. Inspect local response times and reported tokens in [Usage & speed](docs/USER_GUIDE.md#usage-and-speed), with a separate account-limit refresh.
+- **Review controls and usage:** Review and Side Chat start with GPT-6.2 Sol, Extra high effort and Fast speed. Each picker also offers GPT-6.2 Astra when available. Your saved choices take precedence. Choose model, effort and speed together in Review; refresh the catalog and inspect replacement notices without changing your saved choice. Inspect local response times and reported tokens in [Usage & speed](docs/USER_GUIDE.md#usage-and-speed), with a separate account-limit refresh.
 - **Changes PDF:** compare the draft with a fixed baseline using struck deletions and underlined additions, or a clean paper with change markers. The workspace comparison prepares a local PDF, then requests GPT-6.1 Sol explanations. A local-only option is available.
 - **PDF mode:** choose **View → PDF mode** to preview the whole proposed revision, with Changes on the left and Proposed or Original on the right. Click a change to inspect, edit, accept or reject it in a popup. Bulk acceptance checks compilation, including a batch of one. Routine preview updates are local; Sol refinement is optional.
 - **Context and guidance:** Codex can read the current draft and its folder/subfolders as needed; a visible, default-on checkbox controls folder access per paper. You can also import [comment JSON](docs/USER_GUIDE.md#import-prepared-comments) directly, convert outside prose feedback with Codex, or attach references and large pasted text. Short prompts identify the request and scope; Codex reads the unsaved draft, saved instructions, decisions and history through existing tools. Readable context views reuse existing records without extra files to maintain. Side Chat is a movable, resizable panel with its own Model, Effort and Speed controls, optional screenshots, inspectable context and batches of comments. Add individually without closing chat, or add all and review. **Discuss this** carries a chosen suggestion into a follow-up with its exact wording available in the readable chat history.
 - **Beamer slides:** mark ordinary prose, bullet, block and column edits inside frames; use Fit page and a searchable slide outline. Crowded markup is flagged, and unsupported edits remain in Text diff. [Slide support and limits](docs/USER_GUIDE.md#beamer-slides). On macOS, ordinary SWP BMP figures are prepared automatically inside temporary builds; original source and images stay unchanged.
-- **Reading and recovery:** jump between LaTeX and PDF with Command-click, return with Back, search headings and labels in Outline, scroll or search PDFs, preserve the last successful PDF after a failed build, compare saved versions, and export source recovery. **View → Classic view** offers a cream writing surface with bottom suggestions. **Actions → Files & history…** gathers saved state, context and named PDF exports.
+- **LaTeX navigation.** Command-click to jump between source and PDF, or choose Back to return. Hover over a `\ref{label}` or move the caret into it to see its heading or environment. Type `\ref{` to complete a label from the current root file. [Source and PDF navigation](docs/USER_GUIDE.md#read-the-corresponding-pdf-passage)
+- **Returning to a paper.** Use **Review → Resume sections on saved draft** to pick up a section review after reopening. ME shows the draft date and the number of completed sections. **Actions → Files & history…** gives you saved versions and named PDF exports. [Section reviews](docs/USER_GUIDE.md#review-section-by-section)
 
 PDF mode shares the workspace's source, comments, Save and Undo. Its Original snapshot lasts for the open paper session. Exports can contain tentative or removed text; live comment controls and tentative gray shading remain in the editor. See the [PDF mode guide](docs/USER_GUIDE.md#pdf-review-mode) for session behavior and limitations.
 
@@ -43,7 +45,7 @@ PDF mode shares the workspace's source, comments, Save and Undo. Its Original sn
 
 ## Install and run on Mac
 
-Use Node.js 24 LTS with npm, full MacTeX, and your own Codex account for AI features. The locked dependencies install a separate **Codex CLI 0.163.0** for the editor; no Codex desktop app or global CLI is required. The minimum Node version is 22.18. Follow the [setup guide](docs/SETUP.md) before building. **Actions → Settings and Check setup** lets you choose the installed executables and check their versions.
+Use Node.js 24 LTS with npm, full MacTeX, and your own Codex account for AI features. The locked dependencies install a separate **Codex CLI 0.170.0** for the editor; no Codex desktop app or global CLI is required. The minimum Node version is 22.18. Follow the [setup guide](docs/SETUP.md) before building. **Actions → Settings and Check setup** lets you choose the installed executables and check their versions.
 
 From the repository folder containing `package.json`:
 
@@ -55,7 +57,9 @@ npm run build
 npm start
 ```
 
-For AI review, run `npm run codex:login` once if you are not already signed in. Keep **Editor-managed CLI** in Settings; desktop Codex updates do not change it. See [Codex setup](docs/SETUP.md#3-configure-codex-if-you-want-ai-review).
+For AI review, open **Settings → Sign in for ME…** once (or run `npm run codex:login`). ME keeps its Codex sign-in and conversations separate from ChatGPT. Keep **Editor-managed CLI** in Settings; desktop Codex updates do not change it. See [Codex setup](docs/SETUP.md#3-configure-codex-if-you-want-ai-review).
+
+**Upgrading from 1.8.0?** Quit ME, update the source, and repeat the installation and build commands above to pick up the new dependencies. Sign in once through ME. If an earlier paper asks to **Reconnect review**, that action keeps its saved comments, decisions and exchanges available. [Update instructions](docs/SETUP.md#launch-again-or-update)
 
 The rebuild step prepares esbuild. The explicit Electron installer downloads or retrieves the pinned platform runtime and its licences. The build is local and writes `dist/`. `npm start` launches the desktop application without an HTTP server.
 

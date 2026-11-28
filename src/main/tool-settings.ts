@@ -36,6 +36,8 @@ export class ToolSettingsService {
   readonly file: string;
   private readonly timeoutMs: number;
   readonly applicationDirectory: string;
+  private selectionGeneration = 0;
+  private readonly selectedPaths = { codexPath: new Set<string>(), latexmkPath: new Set<string>() };
   constructor(directory: string, timeoutMs = 4000, applicationDirectory = process.cwd()) {
     this.directory = directory; this.file = path.join(directory, 'tool-settings.json'); this.timeoutMs = timeoutMs;
     this.applicationDirectory = applicationDirectory;
@@ -51,6 +53,31 @@ export class ToolSettingsService {
     return settings;
   }
   defaults(): ToolSettings { return this.resolve(defaultToolSettings); }
+  discardSelections(): void {
+    this.selectionGeneration++;
+    this.selectedPaths.codexPath.clear(); this.selectedPaths.latexmkPath.clear();
+  }
+  // Only main supplies this picker. Renderer text is never executable authority.
+  async choose(tool: 'codex' | 'latexmk', pick: () => Promise<string | null>): Promise<string | null> {
+    const generation = this.selectionGeneration, file = await pick();
+    if (!file || generation !== this.selectionGeneration) return null;
+    const selected = await validateExecutable(file);
+    if (generation !== this.selectionGeneration) return null;
+    this.selectedPaths[tool === 'codex' ? 'codexPath' : 'latexmkPath'].add(selected);
+    return selected;
+  }
+  async authorize(input: unknown): Promise<ToolSettings> {
+    const settings = this.resolve(input), current = (await this.load()).settings;
+    for (const key of ['codexPath', 'latexmkPath'] as const) {
+      validateExecutablePath(settings[key]);
+      const builtin = key === 'codexPath' ? settings.codexSource === 'managed' : settings[key] === this.defaults()[key];
+      const saved = settings[key] === current[key] && (key !== 'codexPath' || current.codexSource !== 'managed');
+      if (!builtin && !saved && !this.selectedPaths[key].has(settings[key])) {
+        throw new Error(`Use Choose… in Settings to select the ${key === 'codexPath' ? 'Codex' : 'latexmk'} executable before using or saving it.`);
+      }
+    }
+    return settings;
+  }
   async load(): Promise<{ settings: ToolSettings; notices: string[] }> {
     try {
       const previous = toolSettingsSchema.parse(await readJSON(this.file, 16000)), settings = this.resolve(previous);
@@ -61,7 +88,7 @@ export class ToolSettingsService {
     }
   }
   async save(input: unknown): Promise<ToolSettings> {
-    const settings = this.resolve(input), current = (await this.load()).settings;
+    const settings = await this.authorize(input), current = (await this.load()).settings;
     // An unavailable, unchanged tool must not prevent configuring the other.
     // Changed paths are checked before either setting is written; availability
     // and supported versions are still checked when the tool is used.
@@ -73,10 +100,11 @@ export class ToolSettingsService {
       }
     }
     await writeJSON(this.file, settings, 16000);
+    this.discardSelections();
     return settings;
   }
   async check(input: unknown): Promise<SetupCheck> {
-    const settings = this.resolve(input), texDirectory = path.dirname(settings.latexmkPath);
+    const settings = await this.authorize(input), texDirectory = path.dirname(settings.latexmkPath);
     const probeDirectory = path.join(this.directory, 'setup-check');
     await fs.mkdir(probeDirectory, { recursive: true, mode: 0o700 });
     // These version commands get no account credentials or inherited TeX startup settings.

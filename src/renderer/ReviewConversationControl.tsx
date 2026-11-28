@@ -3,14 +3,19 @@ import type { ReviewConversationState, ReviewConversationHistory, ReviewExchange
 import type { Comment } from '../shared/contracts.ts';
 import { ReviewOutcomeSummary } from './ReviewOutcomeSummary.tsx';
 
-export function ReviewConversationControl({ projectId, onActiveChange, onReuse, comments, onWaiting, disabled }: { projectId: string; onActiveChange(active: boolean): void; onReuse(instruction: string): void; comments: Comment[]; onWaiting(ids: string[]): void; disabled: boolean }) {
+export function ReviewConversationControl({ projectId, onActiveChange, onRecoveryChange, onUnavailableChange, onReuse, comments, onWaiting, disabled }: { projectId: string; onActiveChange(active: boolean): void; onRecoveryChange(needed: boolean): void; onUnavailableChange(unavailable: boolean): void; onReuse(instruction: string): void; comments: Comment[]; onWaiting(ids: string[]): void; disabled: boolean }) {
   const [state, setState] = useState<ReviewConversationState>(), [error, setError] = useState('');
   const [selected, setSelected] = useState(''), [history, setHistory] = useState<ReviewConversationHistory>(), [exchange, setExchange] = useState<ReviewExchange>(), [technical, setTechnical] = useState('');
   const [reused, setReused] = useState(false);
   const [busy, setBusy] = useState(false);
-  useEffect(() => { let live = true; onActiveChange(false); void window.editor.reviewConversation(projectId).then(value => {
-    if (live) { setState(value); setSelected(value.active?.id ?? ''); onActiveChange(!!value.active); }
-  }).catch(e => { if (live) setError(e instanceof Error ? e.message : String(e)); }); return () => { live = false; }; }, [projectId, onActiveChange]);
+  useEffect(() => { let live = true; onActiveChange(false); onRecoveryChange(false); onUnavailableChange(false); void window.editor.reviewConversation(projectId).then(value => {
+    if (live) { setState(value); setSelected(value.active?.id ?? ''); onActiveChange(!!value.active); onRecoveryChange(!!value.active?.needsReconnect); }
+  }).catch(e => {
+    if (!live) return;
+    const message = e instanceof Error ? e.message : String(e);
+    if (message.includes('Choose Fresh review')) onUnavailableChange(true);
+    else setError(message);
+  }); return () => { live = false; }; }, [projectId, onActiveChange, onRecoveryChange, onUnavailableChange]);
   async function load(id = selected, offset = 0) {
     if (!id || busy) return;
     setBusy(true); setError(''); setExchange(undefined); setTechnical(''); setReused(false); setSelected(id);

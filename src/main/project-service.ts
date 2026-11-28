@@ -1,5 +1,8 @@
+import { reviewSections, savedSectionReviewSchema, sectionDraftSchema, type SectionDraft, type SavedSectionReview } from '../shared/section-review.ts';
+import { codexModelIdSchema } from '../shared/codex-models.ts';
 import { ChangeJournal } from './change-journal.ts';
-import { RecentProjectStore } from './recent-projects.ts';
+import { legacyContextFiles, RecentProjectStore } from './recent-projects.ts';
+import { paperLocation, type FileIdentity, type PaperLocation } from './paper-location.ts';
 import { comparisonVersions, keepComparisonVersion, readComparisonVersion } from './comparison-versions.ts';
 import { listVersions, savedVersion, deleteVersion, setVersionBudget, pruneVersions, recordSaveCheckpoints, completeSaveCheckpoints, originalSaveVersion } from './version-history.ts';
 import * as fs from 'node:fs/promises';
@@ -13,14 +16,15 @@ import { prepareDocumentState, readStateFile } from './document-state.ts';
 import { adoptComment, anchorReview } from '../shared/review.ts';
 import { assertRecoveryFits, serializeJSON } from '../shared/persistence.ts';
 import { atomicWrite, digest, exists, normalize, privateDirectory, readJSON, readRegularFile, writeJSON } from './files.ts';
-import { assertBuildDirectory, captureBuildDirectory, type BuildDirectoryIdentity } from './build-input-plan.ts';
+import { editedSourceBytes } from './source-bytes.ts';
+import { assertBuildDirectory, type BuildDirectoryIdentity } from './build-input-plan.ts';
 
-type Recovery = { schemaVersion: 1; baseDiskHash: string; text: string; review: Review; revision?: number };
-async function readProjectSource(file: string, identity: BuildDirectoryIdentity) {
+type Recovery = { schemaVersion: 1; baseDiskHash: string; targetDiskHash?: string; text: string; review: Review; revision?: number };
+async function readProjectSource(file: string, identity: BuildDirectoryIdentity, selectedFile?: FileIdentity) {
   await assertBuildDirectory(path.dirname(file), identity);
   const stat = await fs.lstat(file);
   await assertBuildDirectory(path.dirname(file), identity);
-  const bytes = await readRegularFile(file, 2000000, stat);
+  const bytes = await readRegularFile(file, 2000000, selectedFile ?? stat);
   await assertBuildDirectory(path.dirname(file), identity);
   return bytes;
 }
@@ -29,7 +33,7 @@ async function readRecovery(file: string, rootFile: string): Promise<Recovery | 
   const saved = await readJSON(file) as Recovery;
   const review = reviewSchema.parse(saved.review);
   if (saved.schemaVersion !== 1 || typeof saved.text !== 'string' || saved.text.length > 2000000 ||
-      !/^[a-f0-9]{64}$/.test(saved.baseDiskHash) || review.rootFile !== rootFile ||
+      !/^[a-f0-9]{64}$/.test(saved.baseDiskHash) || (saved.targetDiskHash !== undefined && !/^[a-f0-9]{64}$/.test(saved.targetDiskHash)) || review.rootFile !== rootFile ||
       (saved.revision !== undefined && (!Number.isSafeInteger(saved.revision) || saved.revision < 0))) throw new Error('Invalid saved recovery data.');
   return { ...saved, review };
 }
@@ -46,6 +50,9 @@ function recoveryIdentity(bytes: Buffer) {
   } catch { /* Preserve malformed records byte-for-byte with their own identity. */ }
   return digest(bytes);
 }
+function draftIdentity(review: Review, sourceHash = review.sourceHash) {
+  return digest(JSON.stringify({ ...review, sourceHash, updatedAt: undefined }));
+}
 async function retainRecovery(file: string) {
   if (await exists(file)) {
     const bytes = await readRegularFile(file);
@@ -59,44 +66,66 @@ async function retainRecovery(file: string) {
     await atomicWrite(target, bytes);
   }
 }
+// A storage target applies to every paper in a folder. Save, recovery, pinned
+// comparisons and pruning must see one another's completed protection changes.
+const folderWrites = new Map<string, Promise<void>>();
 export class ProjectService {
   current: Project | null = null;
   readonly changeJournal = new ChangeJournal();
-  private lineEnding = '\n';
-  private bom = '';
   private recoveryRevision = 0;
-  private openedDirectory: { projectId: string; identity: BuildDirectoryIdentity } | null = null;
+  private lastDraftIdentity: string | null = null;
+  private openedDirectory: { projectId: string; location: PaperLocation; contextOwner?: string } | null = null;
+  private retainedDraft: { id: string; diskHash: string; text: string; review: Review } | null = null;
   private queue: Promise<unknown> = Promise.resolve();
   readonly cache: string;
   private readonly writeAtomic: typeof atomicWrite;
   readonly recentProjects: RecentProjectStore;
-  constructor(cache: string, writeAtomic = atomicWrite) { this.cache = cache; this.writeAtomic = writeAtomic; this.recentProjects = new RecentProjectStore(cache); }
-  private serial<T>(action: () => Promise<T>): Promise<T> {
-    const pending = this.queue.then(action, action); this.queue = pending.catch(() => {}); return pending;
+  constructor(cache: string, writeAtomic = atomicWrite, recentProjects = new RecentProjectStore(cache)) { this.cache = cache; this.writeAtomic = writeAtomic; this.recentProjects = recentProjects; }
+  private serial<T>(action: () => Promise<T>, openingFolder?: string): Promise<T> {
+    const run = async () => {
+      const folder = openingFolder ?? this.openedDirectory?.location.directory.path;
+      if (!folder) return action();
+      const pending = (folderWrites.get(folder) ?? Promise.resolve()).then(action);
+      const settled = pending.then(() => {}, () => {});
+      folderWrites.set(folder, settled);
+      try { return await pending; }
+      finally { if (folderWrites.get(folder) === settled) folderWrites.delete(folder); }
+    };
+    const pending = this.queue.then(run); this.queue = pending.catch(() => {}); return pending;
   }
   async settle() { await this.queue; }
   get(projectId: string) {
     if (!this.current || this.current.id !== projectId) throw new Error('This paper is no longer open.');
     return this.current;
   }
-  async assertDirectory(projectId: string): Promise<BuildDirectoryIdentity> {
+  contextOwner(projectId: string) {
+    this.get(projectId);
+    const opened = this.openedDirectory;
+    if (opened?.projectId !== projectId || !opened.contextOwner) throw new Error('Saved paper context could not be verified. Check local editor storage and reopen the paper.');
+    return opened.contextOwner;
+  }
+  async location(projectId: string): Promise<PaperLocation> {
     const p = this.get(projectId), opened = this.openedDirectory;
     if (!opened || opened.projectId !== projectId) throw new Error('The opened paper folder identity is unavailable. Reopen the paper.');
-    await assertBuildDirectory(path.dirname(p.path), opened.identity);
+    const current = await paperLocation(p.path, opened.location.directory, opened.location.fileIdentity);
     this.get(projectId);
-    return { ...opened.identity };
+    opened.location = current;
+    return structuredClone(current);
   }
+  async assertDirectory(projectId: string) { return (await this.location(projectId)).directory; }
   private async dirs(p: Project) {
     await this.assertDirectory(p.id);
     const home = await prepareDocumentState(p.path, true);
     return { home, recovery: await privateDirectory(home, 'recovery') };
   }
   async stateDirectory(projectId: string) { return (await this.dirs(this.get(projectId))).home; }
-  async open(file: string): Promise<Project> { return this.serial(async () => {
-    const actual = await fs.realpath(file);
+  async open(selected: string | PaperLocation, reloadingId?: string): Promise<Project> { return this.serial(async () => {
+    if (reloadingId) this.get(reloadingId);
+    const actual = typeof selected === 'string' ? await fs.realpath(selected) : selected.path;
     if (!['.tex', '.txt'].includes(path.extname(actual).toLowerCase())) throw new Error('Choose a .tex or .txt document.');
-    const directoryIdentity = await captureBuildDirectory(path.dirname(actual));
-    const bytes = await readProjectSource(actual, directoryIdentity);
+    const expected = typeof selected === 'string' ? undefined : selected;
+    const location = await paperLocation(actual, expected?.directory, expected?.fileIdentity), directoryIdentity = location.directory;
+    const bytes = await readProjectSource(actual, directoryIdentity, location.fileIdentity);
     if (bytes.length > 2000000) throw new Error('This first version supports source files up to 2 MB.');
     const raw = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
     const lineEnding = raw.includes('\r\n') ? '\r\n' : '\n';
@@ -121,12 +150,25 @@ export class ProjectService {
       const settingsFile = path.join(home, 'settings.json');
       if (await exists(settingsFile)) {
         try {
-          const settings = await readJSON(settingsFile) as { rootFile: string; engine: unknown; effort?: unknown; fastMode?: unknown; paperInstructions?: unknown; editPreferences?: unknown };
+          const settings = await readJSON(settingsFile) as { rootFile: string; engine: unknown; reviewModel?: string | null; effort?: unknown; fastMode?: unknown; paperInstructions?: unknown; editPreferences?: unknown };
           if (settings.rootFile !== name) throw new Error('Different root document');
           p.engine = engineSchema.parse(settings.engine);
+          p.reviewModel = codexModelIdSchema.nullable().optional().parse(settings.reviewModel);
           p.effort = effortSchema.parse(settings.effort ?? defaults.effort);
           p.fastMode = fastModeSchema.parse(settings.fastMode ?? defaults.fastMode);
-          p.paperInstructions = paperInstructionsSchema.parse(settings.paperInstructions ?? '');
+          const instructions = paperInstructionsSchema.parse(settings.paperInstructions ?? '');
+          if (instructions) {
+            let confirmed = false;
+            try {
+              const marker = await readJSON(path.join(this.cache, 'paper-guidance', digest(actual) + '.json'), 16384) as { paper: string; digest: string };
+              confirmed = marker.paper === actual && marker.digest === this.guidanceDigest(directoryIdentity, instructions);
+            } catch { /* A missing or unreadable local confirmation leaves the text available for inspection. */ }
+            if (confirmed) p.paperInstructions = instructions;
+            else {
+              p.unconfirmedInstructions = instructions;
+              notices.push('This folder contains paper instructions. Inspect them in Review → More options → Paper instructions before using them with Codex.');
+            }
+          }
           p.editPreferences = editPreferencesSchema.parse(settings.editPreferences ?? {});
         } catch { notices.push('Some saved paper settings could not be used. Check the review instructions and selectors; the settings file was kept.'); }
       }
@@ -152,7 +194,7 @@ export class ProjectService {
         recoveryRevision = Math.max(pending?.revision ?? 0, saved?.revision ?? 0);
         const legacyOrder = !!pending && !!saved && (pending.revision === undefined || saved.revision === undefined);
         const latest = pending && (!saved || legacyOrder || pending.revision! >= saved.revision!) ? pending : saved;
-        const committed = !!pending && digest(bom + pending.text.replace(/\n/g, lineEnding)) === diskHash;
+        const committed = !!pending && (pending.targetDiskHash ?? digest(bom + pending.text.replace(/\n/g, lineEnding))) === diskHash;
         // A source rename can commit and then report an error before the in-memory base hash advances.
         // Only this matching journal proves that a newer session can be rebased onto those source bytes.
         const compatible = latest && (latest.baseDiskHash === diskHash ||
@@ -181,33 +223,84 @@ export class ProjectService {
     p.review = anchorReview(p.text, review, review.sourceHash === digest(p.text));
     await fs.mkdir(this.cache, { recursive: true });
     await assertBuildDirectory(path.dirname(actual), directoryIdentity);
-    await writeJSON(path.join(this.cache, 'last-project.json'), { path: actual });
+    let contextOwner: string | undefined;
+    try { contextOwner = await this.recentProjects.contextOwner(actual, directoryIdentity, true); }
+    catch { p.notices.push('Saved paper context could not be verified. References and conversations are unavailable. Earlier records and shortcuts were kept.'); }
+    if (contextOwner && contextOwner !== actual && (await legacyContextFiles(this.cache, actual)).length) {
+      p.notices.push('Earlier references or conversations at this path could not be matched to this folder. Those files were kept. Reattach any references you want to use here.');
+    }
+    if (contextOwner) await this.recentProjects.rememberLast(location);
     await assertBuildDirectory(path.dirname(actual), directoryIdentity);
-    this.openedDirectory = { projectId: p.id, identity: directoryIdentity };
+    this.openedDirectory = { projectId: p.id, location, contextOwner };
     // Opening is a comparison checkpoint, independent of Save and the pinned baseline.
     p.sessionBaseline = baselineSchema.parse({ schemaVersion: 1, rootFile: p.name, name: 'Session start', text: p.text, sourceHash: digest(p.text), createdAt: new Date().toISOString(), sourcePath: null });
-    this.current = p; this.lineEnding = lineEnding; this.bom = bom; this.recoveryRevision = recoveryRevision;
+    this.current = p; this.recoveryRevision = recoveryRevision;
+    this.lastDraftIdentity = draftIdentity(p.review, digest(p.text));
     try { const dirs = await this.dirs(p); await writeJSON(path.join(dirs.home, 'session-start.json'), p.sessionBaseline); }
     catch { p.notices.push('The session comparison is available in memory, but its checkpoint could not be saved.'); }
     try { await this.changeJournal.open((await this.dirs(p)).home, p.text, p.review.comments); }
     catch { this.changeJournal.notice = 'Reason recording is unavailable; exact comparison still works.'; }
-    try { await this.recentProjects.record(actual); }
+    this.retainedDraft = null;
+    try { if (contextOwner) await this.recentProjects.record(actual, directoryIdentity, location.fileIdentity); }
     catch { p.notices.push('The paper opened, but the recent-project list could not be updated. Use Open paper to find it again.'); }
     return structuredClone(p);
-  }); }
+  }, typeof selected === 'string' ? path.resolve(path.dirname(selected)) : selected.directory.path); }
   async resume() {
-    const file = path.join(this.cache, 'last-project.json');
-    if (!(await exists(file))) return null;
-    const saved = await readJSON(file) as { path?: string };
-    return typeof saved.path === 'string' ? this.open(saved.path) : null;
+    const saved = await this.recentProjects.last();
+    return saved ? this.open(saved) : null;
   }
-  async close(projectId: string) { return this.serial(async () => {
+  async reload(id: string, claim: (location: PaperLocation) => Promise<boolean>) {
+    const location = await this.location(id);
+    if (!await claim(location)) throw new Error('Another window owns this paper. Use Locate paper… to select its location.');
+    return this.open(location, id);
+  }
+  retainedProject(projectId: string, notice: string) {
+    const project = structuredClone(this.get(projectId)), draft = this.retainedDraft;
+    if (draft?.id === projectId && draft.diskHash === project.diskHash) { project.text = draft.text; project.review = structuredClone(draft.review); project.recovered = true; }
+    project.notices.push(notice);
+    return project;
+  }
+  async close(projectId: string, next: PaperLocation | null = null) { return this.serial(async () => {
     this.get(projectId);
     // Forget only automatic reopening, after recovery has been flushed by the
     // renderer. Keep every source, review, version and recovery record in place.
-    await this.writeAtomic(path.join(this.cache, 'last-project.json'), serializeJSON({ path: null }));
-    this.current = null; this.openedDirectory = null;
-    this.lineEnding = '\n'; this.bom = ''; this.recoveryRevision = 0;
+    await this.recentProjects.replaceLast(this.get(projectId).path, next, this.writeAtomic);
+    this.current = null; this.openedDirectory = null; this.retainedDraft = null;
+    this.recoveryRevision = 0;
+    this.lastDraftIdentity = null;
+  }); }
+  async savedSectionReview(id: string): Promise<SavedSectionReview | null> {
+    const p = this.get(id), home = await this.stateDirectory(id);
+    try {
+      const record = savedSectionReviewSchema.parse(await readJSON(path.join(home, 'section-review.json')));
+      if (record.rootFile !== p.name || record.completed > record.total || reviewSections(record.text).length !== record.total) throw new Error('The saved section review does not match this paper.');
+      return record.completed === record.total ? null : record;
+    } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null; throw error; }
+  }
+  beginSectionReview(id: string, draft: SectionDraft, conversationId: string) { return this.serial(async () => {
+    const p = this.get(id), checked = sectionDraftSchema.parse(draft);
+    const record = { ...checked, rootFile: p.name, id: randomUUID(), conversationId, startedAt: new Date().toISOString(), completed: 0, total: reviewSections(checked.text).length };
+    await writeJSON(path.join(await this.stateDirectory(id), 'section-review.json'), record);
+    return record;
+  }); }
+  rebindSectionReview(id: string, runId: string, conversationId: string) { return this.serial(async () => {
+    const previous = await this.savedSectionReview(id);
+    if (!previous || previous.id !== runId) throw new Error('Section progress changed. Reopen Review to see the saved draft.');
+    const record = savedSectionReviewSchema.parse({ ...previous, conversationMode: 'fresh', conversationId });
+    await writeJSON(path.join(await this.stateDirectory(id), 'section-review.json'), record);
+    return record;
+  }); }
+  async sectionForRequest(id: string, runId: string, text: string, from: number, to: number) {
+    const record = await this.savedSectionReview(id);
+    const section = record && reviewSections(record.text)[record.completed];
+    if (!record || record.id !== runId || record.text !== text || section?.from !== from || section.to !== to) throw new Error('Section progress changed. Reopen Review to resume the saved draft.');
+    if (!record.conversationId) throw new Error('This older section checkpoint did not record its conversation. Choose Start fresh review of saved draft in Review.');
+    return record;
+  }
+  finishSection(id: string, record: SavedSectionReview) { return this.serial(async () => {
+    const current = await this.savedSectionReview(id);
+    if (current?.id !== record.id || current.conversationId !== record.conversationId || current.completed !== record.completed) throw new Error('Section progress changed. Your completed comments are available in History or waiting results.');
+    await writeJSON(path.join(await this.stateDirectory(id), 'section-review.json'), { ...current, completed: current.completed + 1 });
   }); }
   private checked(input: BufferInput) {
     const parsed = bufferSchema.parse(input), p = this.get(parsed.projectId);
@@ -219,36 +312,49 @@ export class ProjectService {
     if (this.recoveryRevision >= Number.MAX_SAFE_INTEGER) throw new Error('Recovery revision limit reached. The existing files were preserved.');
     return { schemaVersion: 1, baseDiskHash: p.diskHash, text, review, revision: ++this.recoveryRevision };
   }
+  private guidanceDigest(folder: BuildDirectoryIdentity, instructions: string) {
+    return digest(JSON.stringify([folder.dev, folder.ino, instructions]));
+  }
+  private async writeGuidance(p: Project, instructions: string, preferences: EditPreferences) {
+    const dirs = await this.dirs(p), folder = await this.assertDirectory(p.id);
+    await writeJSON(path.join(dirs.home, 'settings.json'), { rootFile: p.name, reviewModel: p.reviewModel, engine: p.engine, effort: p.effort, paperInstructions: instructions, editPreferences: preferences, fastMode: p.fastMode });
+    const local = await privateDirectory(this.cache, 'paper-guidance');
+    await writeJSON(path.join(local, digest(p.path) + '.json'), { paper: p.path, digest: this.guidanceDigest(folder, instructions) }, 16384);
+    p.paperInstructions = instructions; p.editPreferences = preferences; delete p.unconfirmedInstructions;
+  }
+  setReviewModel(projectId: string, model: string | null | undefined) { return this.serial(async () => {
+    const p = this.get(projectId), checked = codexModelIdSchema.nullable().optional().parse(model);
+    await writeJSON(path.join((await this.dirs(p)).home, 'settings.json'), { rootFile: p.name, engine: p.engine, effort: p.effort,
+      fastMode: p.fastMode, paperInstructions: p.unconfirmedInstructions ?? p.paperInstructions, editPreferences: p.editPreferences ?? defaultEditPreferences(), reviewModel: checked });
+    p.reviewModel = checked;
+  }); }
   async setEngine(projectId: string, engine: Engine) { return this.serial(async () => {
     const p = this.get(projectId), checked = engineSchema.parse(engine), dirs = await this.dirs(p);
-    await writeJSON(path.join(dirs.home, 'settings.json'), { rootFile: p.name, engine: checked, effort: p.effort, paperInstructions: p.paperInstructions, editPreferences: p.editPreferences ?? defaultEditPreferences(), fastMode: p.fastMode });
+    await writeJSON(path.join(dirs.home, 'settings.json'), { rootFile: p.name, reviewModel: p.reviewModel, engine: checked, effort: p.effort, paperInstructions: p.unconfirmedInstructions ?? p.paperInstructions, editPreferences: p.editPreferences ?? defaultEditPreferences(), fastMode: p.fastMode });
     p.engine = checked;
   }); }
   async setPaperReviewSettings(projectId: string, input: PaperReviewSettings) { return this.serial(async () => {
     const p = this.get(projectId), checked = paperReviewSettingsSchema.parse(input), dirs = await this.dirs(p);
     const { engine, effort, fastMode, ...editPreferences } = checked;
-    await writeJSON(path.join(dirs.home, 'settings.json'), { rootFile: p.name, engine, effort, fastMode, editPreferences, paperInstructions: p.paperInstructions });
+    await writeJSON(path.join(dirs.home, 'settings.json'), { rootFile: p.name, reviewModel: p.reviewModel, engine, effort, fastMode, editPreferences, paperInstructions: p.unconfirmedInstructions ?? p.paperInstructions });
     Object.assign(p, { engine, effort, fastMode, editPreferences });
   }); }
   async setEffort(projectId: string, effort: Effort) { return this.serial(async () => {
     const p = this.get(projectId), checked = effortSchema.parse(effort), dirs = await this.dirs(p);
-    await writeJSON(path.join(dirs.home, 'settings.json'), { rootFile: p.name, engine: p.engine, effort: checked, paperInstructions: p.paperInstructions, editPreferences: p.editPreferences ?? defaultEditPreferences(), fastMode: p.fastMode });
+    await writeJSON(path.join(dirs.home, 'settings.json'), { rootFile: p.name, reviewModel: p.reviewModel, engine: p.engine, effort: checked, paperInstructions: p.unconfirmedInstructions ?? p.paperInstructions, editPreferences: p.editPreferences ?? defaultEditPreferences(), fastMode: p.fastMode });
     p.effort = checked;
   }); }
   async setFastMode(projectId: string, fastMode: boolean) { return this.serial(async () => {
     const p = this.get(projectId), checked = fastModeSchema.parse(fastMode), dirs = await this.dirs(p);
-    await writeJSON(path.join(dirs.home, 'settings.json'), { rootFile: p.name, engine: p.engine, effort: p.effort, paperInstructions: p.paperInstructions, editPreferences: p.editPreferences ?? defaultEditPreferences(), fastMode: checked });
+    await writeJSON(path.join(dirs.home, 'settings.json'), { rootFile: p.name, reviewModel: p.reviewModel, engine: p.engine, effort: p.effort, paperInstructions: p.unconfirmedInstructions ?? p.paperInstructions, editPreferences: p.editPreferences ?? defaultEditPreferences(), fastMode: checked });
     p.fastMode = checked;
   }); }
   async setPaperInstructions(projectId: string, instructions: string) { return this.serial(async () => {
-    const p = this.get(projectId), checked = paperInstructionsSchema.parse(instructions), dirs = await this.dirs(p);
-    await writeJSON(path.join(dirs.home, 'settings.json'), { rootFile: p.name, engine: p.engine, effort: p.effort, paperInstructions: checked, editPreferences: p.editPreferences ?? defaultEditPreferences(), fastMode: p.fastMode });
-    p.paperInstructions = checked;
+    const p = this.get(projectId);
+    await this.writeGuidance(p, paperInstructionsSchema.parse(instructions), p.editPreferences ?? defaultEditPreferences());
   }); }
   async setPaperGuidance(projectId: string, instructions: string, preferences: EditPreferences) { return this.serial(async () => {
-    const p = this.get(projectId), checked = paperInstructionsSchema.parse(instructions), edits = editPreferencesSchema.parse(preferences), dirs = await this.dirs(p);
-    await writeJSON(path.join(dirs.home, 'settings.json'), { rootFile: p.name, engine: p.engine, effort: p.effort, paperInstructions: checked, editPreferences: edits, fastMode: p.fastMode });
-    p.paperInstructions = checked; p.editPreferences = edits;
+    await this.writeGuidance(this.get(projectId), paperInstructionsSchema.parse(instructions), editPreferencesSchema.parse(preferences));
   }); }
   async setWorkspace(projectId: string, workspace: WorkspaceState) { return this.serial(async () => {
     const p = this.get(projectId), checked = workspaceSchema.parse(workspace), dirs = await this.dirs(p);
@@ -325,11 +431,11 @@ export class ProjectService {
     p.baseline = baseline;
     return structuredClone(baseline);
   }
-  async versionHistory(projectId: string) { return this.serial(() => listVersions(this.get(projectId).path)); }
-  async deleteSavedVersion(projectId: string, versionId: string) { return this.serial(() => deleteVersion(this.get(projectId).path, versionId)); }
-  async setHistoryBudget(projectId: string, bytes: number) { return this.serial(() => setVersionBudget(this.get(projectId).path, bytes)); }
+  async versionHistory(projectId: string) { return this.serial(async () => listVersions(await this.location(projectId))); }
+  async deleteSavedVersion(projectId: string, versionId: string) { return this.serial(async () => deleteVersion(await this.location(projectId), versionId)); }
+  async setHistoryBudget(projectId: string, bytes: number) { return this.serial(async () => setVersionBudget(await this.location(projectId), bytes)); }
   async compareSavedVersion(projectId: string, versionId: string) { return this.serial(async () => {
-    const p = this.get(projectId), version = await savedVersion(p.path, versionId);
+    const p = this.get(projectId), version = await savedVersion(await this.location(projectId), versionId);
     return this.keepBaseline(p, 'Version ' + new Date(version.createdAt).toLocaleString(), version.text);
   }); }
   async baselineFromFile(projectId: string, file: string) {
@@ -345,18 +451,28 @@ export class ProjectService {
     const directoryIdentity = await this.assertDirectory(projectId);
     const stat = await fs.lstat(p.path);
     if (!stat.isFile() || stat.isSymbolicLink()) throw new Error('The source path was replaced. Reopen the paper before saving; your recovery is preserved.');
-    if (digest(await readProjectSource(p.path, directoryIdentity)) !== p.diskHash) throw new Error('The source changed in another editor. Reload it before saving or compiling; your recovery is preserved.');
+    const bytes = await readProjectSource(p.path, directoryIdentity);
+    if (digest(bytes) !== p.diskHash) throw new Error('The source changed in another editor. Reload it before saving or compiling; your recovery is preserved.');
+    return bytes;
   }
   async persist(input: BufferInput) { return this.serial(async () => {
-    const { p, text, review } = this.checked(input), recovery = this.recovery(p, text, review);
-    const sessionJSON = serializeJSON(recovery), reviewJSON = serializeJSON(review);
+    const { p, text, review } = this.checked(input), identity = draftIdentity(review);
+    this.retainedDraft = { id: p.id, diskHash: p.diskHash, text, review };
+    // Opening, viewing or closing a paper can flush the original snapshot.
+    // An unchanged window has nothing to write, even if another writer edited its recovery.
+    if (identity === this.lastDraftIdentity) return;
     const dirs = await this.dirs(p), sessionFile = path.join(dirs.recovery, 'session.json');
     const old = await readRecovery(sessionFile, p.name);
-    if (old && old.baseDiskHash !== p.diskHash) await retainRecovery(sessionFile);
+    const pending = await readRecovery(path.join(dirs.recovery, 'save.json'), p.name);
+    this.recoveryRevision = Math.max(this.recoveryRevision, old?.revision ?? 0, pending?.revision ?? 0);
+    const sessionJSON = serializeJSON(this.recovery(p, text, review)), reviewJSON = serializeJSON(review);
+    if (old && (old.baseDiskHash !== p.diskHash || draftIdentity(old.review, digest(old.text)) !== this.lastDraftIdentity)) await retainRecovery(sessionFile);
     // Keep any interrupted-save journal as proof of a possible committed source transition.
     // The higher session revision supersedes it even if this process stops before writing review.json.
+    this.lastDraftIdentity = null;
     await atomicWrite(sessionFile, sessionJSON);
     await atomicWrite(path.join(dirs.home, 'review.json'), reviewJSON);
+    this.lastDraftIdentity = identity;
     // Reviews may be requested before Save. Expose the latest durable decisions
     // to Codex without treating the unsaved manuscript as a saved disk version.
     p.review = review;
@@ -364,42 +480,48 @@ export class ProjectService {
   }); }
   async save(input: BufferInput) { return this.serial(async () => {
     const { p, text, review } = this.checked(input);
-    const recovery = this.recovery(p, text, review), bytes = this.bom + text.replace(/\n/g, this.lineEnding);
+    const previous = await this.assertUnchanged(p.id), bytes = editedSourceBytes(previous, text);
+    const sourceChanged = previous !== bytes, targetDiskHash = sourceChanged ? digest(bytes) : p.diskHash;
+    const recovery = this.recovery(p, text, review);
     // Preflight the journal, sidecar and rebased session before changing any
     // saved state. Source byte-limit failures still retain a readable draft.
-    const journalJSON = serializeJSON(recovery), reviewJSON = serializeJSON(review);
-    const sessionJSON = serializeJSON({ ...recovery, baseDiskHash: digest(bytes) });
-    await this.assertUnchanged(p.id);
-    try { await fs.access(p.path, fs.constants.W_OK); }
-    catch { throw new Error('The source file is read-only. Save stopped; the original source was preserved.'); }
+    // Compact the journal so the additional commit hash also fits already-admitted recovery records.
+    const journalJSON = serializeJSON({ ...recovery, targetDiskHash }, undefined, 0), reviewJSON = serializeJSON(review);
+    const sessionJSON = serializeJSON({ ...recovery, baseDiskHash: targetDiskHash });
+    if (sourceChanged) {
+      try { await fs.access(p.path, fs.constants.W_OK); }
+      catch { throw new Error('The source file is read-only. Use Export source to save a copy.'); }
+    }
     const dirs = await this.dirs(p);
     const journal = path.join(dirs.recovery, 'save.json');
     await retainRecovery(journal);
+    this.lastDraftIdentity = null;
     await this.writeAtomic(journal, journalJSON);
     if (Buffer.byteLength(bytes) > 2000000) throw new Error('The edited source exceeds the 2 MB file limit. Save stopped; the original source and your recovery draft were preserved.');
-    const previous = await readProjectSource(p.path, await this.assertDirectory(p.id));
-    if (digest(previous) !== p.diskHash) throw new Error('The source changed in another editor. Reload it before saving; your recovery is preserved.');
     const backups = await privateDirectory(dirs.home, 'backups');
-    for (const content of [previous, Buffer.from(bytes)]) {
+    for (const content of sourceChanged ? [previous, bytes] : [previous]) {
       const file = path.join(backups, `source-${digest(content)}.tex`);
       if (await exists(file)) {
         if ((await fs.lstat(file)).isSymbolicLink() || digest(await readRegularFile(file, 2000000)) !== digest(content)) throw new Error('A saved source backup is inconsistent. Save stopped before replacing the source. Check ' + file);
       } else await this.writeAtomic(file, content);
     }
-    const checkpointsRecorded = await recordSaveCheckpoints(dirs.home, p.name, digest(previous), digest(bytes), this.writeAtomic);
-    await this.writeAtomic(p.path, bytes, async () => { await this.assertUnchanged(p.id); await fs.access(p.path, fs.constants.W_OK); });
-    p.diskHash = digest(bytes); p.text = text; p.review = review;
+    const checkpointsRecorded = await recordSaveCheckpoints(dirs.home, p.name, p.diskHash, targetDiskHash, this.writeAtomic);
+    if (sourceChanged) {
+      await this.writeAtomic(p.path, bytes, async () => { await this.assertUnchanged(p.id); await fs.access(p.path, fs.constants.W_OK); }, { preserveSourceMetadata: true });
+    } else await this.assertUnchanged(p.id);
+    p.diskHash = targetDiskHash; p.text = text; p.review = review;
     await this.writeAtomic(path.join(dirs.home, 'review.json'), reviewJSON);
     await retainRecovery(path.join(dirs.recovery, 'session.json'));
     await this.writeAtomic(path.join(dirs.recovery, 'session.json'), sessionJSON);
     await fs.unlink(journal);
+    this.lastDraftIdentity = draftIdentity(review);
     // History maintenance is after the complete save. Failure here must not claim
     // the source was unsaved, nor prune a version needed by an interrupted save.
     const historyNotices: string[] = checkpointsRecorded ? [] : ['Source saved; version history needs attention. save-checkpoints.json could not be verified and was preserved. History updates and deletion are paused.'];
     if (checkpointsRecorded) for (const maintain of [
       () => completeSaveCheckpoints(dirs.home, p.name, digest(previous), p.diskHash, this.writeAtomic),
       async () => { if (!p.baseline && !(await exists(path.join(dirs.home, 'baseline.json')))) await this.keepBaseline(p, 'Before first editor Save', await originalSaveVersion(dirs.home, p.name)); },
-      async () => { const history = await pruneVersions(p.path, [digest(previous), p.diskHash]); historyNotices.push(...history.notices); }
+      async () => { const history = await pruneVersions(await this.location(p.id), [digest(previous), p.diskHash]); historyNotices.push(...history.notices); }
     ]) try { await maintain(); } catch (e) { historyNotices.push('Source saved; version history needs attention. ' + String(e)); }
     await this.changeJournal.record(text, review.comments);
     return { diskHash: p.diskHash, baseline: p.baseline, historyNotice: historyNotices.join(' ') };
@@ -416,7 +538,22 @@ export class ProjectService {
     }
     const list = Array.isArray(value) ? value : value.comments;
     if (!Array.isArray(list)) throw new Error('Expected a JSON review with a comments array.');
-    const comments = list.map((c, i) => commentSchema.parse({ ...c, id: c.id ?? `import-${i + 1}`, title: c.title ?? 'Review suggestion', explanation: c.explanation ?? c.comment ?? '', original: c.original, replacement: c.replacement ?? null, ...(c.alternatives === undefined ? {} : { alternatives: Array.isArray(c.alternatives) ? c.alternatives.map((a: Record<string, unknown>, n: number) => ({ ...a, id: a.id ?? `option-${n + 1}`, label: a.label ?? `Option ${n + 1}`, reason: a.reason ?? '', packages: a.packages ?? [] })) : c.alternatives }) }));
+    const currentSnapshot = value.sourceHash === digest(text);
+    const comments = list.map((c, i) => {
+      if (!c || typeof c !== 'object') throw new Error('Each imported comment must be an object.');
+      // Import proposals. Only the local review and recovery stores restore decisions and drafts.
+      return commentSchema.parse({
+        id: c.id ?? `import-${i + 1}`, category: c.category, title: c.title ?? 'Review suggestion',
+        explanation: c.explanation ?? c.comment ?? '', original: c.original, replacement: c.replacement ?? null,
+        before: c.before, after: c.after, from: c.from, to: c.to, packages: c.packages,
+        validity: currentSnapshot && Number.isInteger(c.from) && Number.isInteger(c.to) && c.original ? 'current' : 'missing',
+        reviewedSourceHash: value.sourceHash,
+        alternatives: Array.isArray(c.alternatives) ? c.alternatives.map((a: Record<string, unknown>, n: number) => ({
+          id: a.id ?? `option-${n + 1}`, label: a.label ?? `Option ${n + 1}`, reason: a.reason ?? '',
+          replacement: a.replacement, packages: a.packages ?? [], original: a.original
+        })) : c.alternatives
+      });
+    });
     const review = reviewSchema.parse({ schemaVersion: 1, rootFile: p.name, sourceHash: digest(text), activeId: comments[0]?.id ?? null, comments, updatedAt: new Date().toISOString() });
     return !Array.isArray(value) && value.sourceHash !== undefined
       ? anchorReview(text, review, value.sourceHash === digest(text))

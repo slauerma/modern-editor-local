@@ -1,3 +1,4 @@
+import { editorWindowProbe } from './editor-window-probe.mjs';
 // Native Electron regression with synthetic files and controlled Codex answers.
 // Run after npm run build. Playwright is resolved from this project's package by
 // default; --playwright-package /path/to/package.json selects an installed copy.
@@ -45,11 +46,7 @@ globalThis.__proposalProbe=proposalProbe;
 await build({
   entryPoints: [path.join(appRoot, 'src/main/index.ts')], outfile: path.join(copy, 'dist/main.cjs'),
   bundle: true, platform: 'node', format: 'cjs', target: 'node22', external: ['electron'],
-  plugins: [{ name: 'controlled-discussion-boundary', setup(b) {
-    b.onLoad({ filter: /src\/main\/index\.ts$/ }, async args => ({
-      contents: await fs.readFile(args.path, 'utf8') + injection, loader: 'ts'
-    }));
-  } }]
+  plugins: [editorWindowProbe(injection)]
 });
 const reader = await build({
   stdin: { contents: "import {EditorView} from '@codemirror/view';window.editorViewForTest=element=>EditorView.findFromDOM(element);", resolveDir: appRoot },

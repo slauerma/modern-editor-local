@@ -9,6 +9,7 @@ import { ProjectService } from '../src/main/project-service.ts';
 import { ReferenceService } from '../src/main/reference-service.ts';
 import { AttachmentService } from '../src/main/attachment-service.ts';
 import { CompileService } from '../src/main/compile-service.ts';
+import { captureBuildDirectory } from '../src/main/build-input-plan.ts';
 import { ProjectFilesService } from '../src/main/project-files.ts';
 import { HelpChat } from '../src/main/help-chat.ts';
 import { CodexClient } from '../src/main/codex-client.ts';
@@ -100,7 +101,7 @@ test('oversized or invalid pasted text is refused without replacing saved contex
 test('a failed context registry write removes only its unregistered payload', async t => {
   const f = await fixture(t), original = fs.rename.bind(fs);
   const saved = await f.references.paste(f.paper.id, { name: 'Keep', text: 'Keep this context.' });
-  const registry = path.join(f.references.directory, digest(f.file) + '.json');
+  const registry = path.join(f.references.directory, digest(f.projects.contextOwner(f.paper.id)) + '.json');
   const previousFiles = (await fs.readdir(f.references.directory)).sort();
   t.mock.method(fs, 'rename', async (from: any, to: any) => {
     if (String(to) === registry) throw new Error('Registry write failed');
@@ -114,7 +115,7 @@ test('a failed context registry write removes only its unregistered payload', as
 
 test('a registry error after commit preserves and exposes the registered context', async t => {
   const f = await fixture(t), original = fs.rename.bind(fs);
-  const registry = path.join(f.references.directory, digest(f.file) + '.json');
+  const registry = path.join(f.references.directory, digest(f.projects.contextOwner(f.paper.id)) + '.json');
   t.mock.method(fs, 'rename', async (from: any, to: any) => {
     await original(from, to);
     if (String(to) === registry) throw new Error('Post-commit storage error');
@@ -185,7 +186,7 @@ test('Files inventory and PDF export use exact paper-scoped artifacts and surviv
   const f = await fixture(t), compiler = new CompileService(f.projects, path.join(f.runtime, 'builds'));
   const pdfPath = path.join(f.root, 'captured.pdf'), bytes = Buffer.from('%PDF-1.4\nSynthetic immutable export\n%%EOF');
   await fs.writeFile(pdfPath, bytes);
-  (compiler as any).records.set('build', { projectId: f.paper.id, pdf: pdfPath, pdfHash: digest(bytes), build: { id: 'build', success: true, purpose: 'proposal', sourceHash: digest('Candidate source') } });
+  (compiler as any).records.set('build', { projectId: f.paper.id, output: await captureBuildDirectory(f.root), pdf: pdfPath, pdfHash: digest(bytes), build: { id: 'build', success: true, purpose: 'proposal', sourceHash: digest('Candidate source') } });
   const snapshot = await compiler.exportPdf(f.paper.id, 'build');
   assert.deepEqual(Buffer.from(snapshot.bytes), bytes); assert.equal(snapshot.purpose, 'proposal'); assert.equal(snapshot.sourceHash, digest('Candidate source'));
   await assert.rejects(compiler.exportPdf('other-project', 'build'), /no longer open/);
@@ -196,7 +197,7 @@ test('Files inventory and PDF export use exact paper-scoped artifacts and surviv
   assert.equal(await service.resolve(f.paper.id, source.id), f.file);
   await assert.rejects(service.resolve(f.paper.id, f.file), /Refresh/);
   await assert.rejects(service.resolve('other-project', source.id), /Refresh/);
-  await fs.writeFile(path.join(f.references.directory, digest(f.file) + '.json'), '{broken');
+  await fs.writeFile(path.join(f.references.directory, digest(f.projects.contextOwner(f.paper.id)) + '.json'), '{broken');
   const partial = await service.list(f.paper.id);
   assert(partial.items.some(i => i.path === f.file)); assert(partial.notices.some(n => n.includes('Context')));
   assert.equal(await fs.readFile(f.file, 'utf8'), f.text);

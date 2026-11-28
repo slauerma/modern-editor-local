@@ -1,3 +1,4 @@
+import { editorWindowProbe } from './editor-window-probe.mjs';
 // Real Electron UI and persistence with controlled, synthetic streamed replies.
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -27,13 +28,13 @@ chatClient.run=async(prompt,schema,progress,effort,fast,reader,options)=>{
   finally {await reader?.cancel();probe.publish=null;probe.finish=null;probe.stop=null;}
 };
 chatClient.cancel=async()=>{probe.stop?.();};
-CodexClient.prototype.listModels=async()=>['gpt-6.1-sol','gpt-6-astra'].map((id,i)=>({id,name:id,isDefault:i===0,efforts:['low','medium','high'],fast:true,images:true,hidden:false,upgrade:null}));
+CodexClient.prototype.listModels=async()=>['gpt-6.2-sol','gpt-6.2-astra','gpt-6.1-sol'].map((id,i)=>({id,name:id,isDefault:i===0,efforts:['low','medium','high','xhigh'],fast:true,images:true,hidden:false,upgrade:null}));
 probe.comments=()=>projects.get(probe.projectId).review.comments;
 probe.active=()=>projects.get(probe.projectId).review.activeId;
 globalThis.__suggestProbe=probe;
 `;
 await build({ entryPoints: [path.join(repo, 'src/main/index.ts')], outfile: path.join(copy, 'dist/main.cjs'), bundle: true, platform: 'node', format: 'cjs', target: 'node22', external: ['electron'],
-  plugins: [{ name: 'chat-suggest-probe', setup(b) { b.onLoad({ filter: /src\/main\/index\.ts$/ }, async a => ({ contents: await fs.readFile(a.path, 'utf8') + injection, loader: 'ts' })); } }] });
+  plugins: [editorWindowProbe(injection)] });
 const draft = 'The proof are short.\n\nThe result are useful.\n\nThe claim are clear.';
 const paper = path.join(root, 'paper'); await fs.mkdir(paper, { recursive: true });
 const file = path.join(paper, 'main.txt'); await fs.writeFile(file, draft);
@@ -71,12 +72,14 @@ try {
   const handle = await button('Move Side Chat').boundingBox();
   await page.mouse.move(handle.x + 70, handle.y + 12); await page.mouse.down(); await page.mouse.move(100, handle.y + 12, { steps: 8 }); await page.mouse.up();
   await page.getByLabel('Side Chat settings', { exact: true }).click();
-  await poll(() => page.getByLabel('Side Chat model', { exact: true }).isEnabled(), 'chat models');
-  await page.getByLabel('Side Chat model', { exact: true }).selectOption('gpt-6-astra');
+  await poll(() => page.getByLabel('Side Chat answer model', { exact: true }).isEnabled(), 'chat models');
+  await page.getByLabel('Side Chat answer model', { exact: true }).selectOption('gpt-6.2-astra');
   await page.getByLabel('Side Chat effort', { exact: true }).selectOption('high');
   await page.getByLabel('Side Chat speed', { exact: true }).selectOption('standard');
   await page.getByLabel('Side Chat settings', { exact: true }).click();
   await page.getByLabel('Message to Codex Side Chat', { exact: true }).fill('Correct the three verbs.');
+  assert.match(await page.getByLabel('Side Chat settings', { exact: true }).innerText(), /Answer model.*Astra/i);
+  assert.match(await button('Suggest edits').innerText(), /Sol · Low · Fast/);
   await button('Suggest edits').click();
   await poll(() => application.evaluate(() => typeof globalThis.__suggestProbe.publish === 'function'), 'quick action ready');
   const request = await application.evaluate(() => globalThis.__suggestProbe.request);
@@ -106,7 +109,7 @@ try {
   await application.evaluate((_, comments) => globalThis.__suggestProbe.finish(comments), [comment('short.', 'concise.')]);
   await poll(() => button('Suggest edits').isEnabled(), 'final-only completed');
   await page.getByLabel('Side Chat settings', { exact: true }).click();
-  assert.equal(await page.getByLabel('Side Chat model', { exact: true }).inputValue(), 'gpt-6-astra');
+  assert.equal(await page.getByLabel('Side Chat answer model', { exact: true }).inputValue(), 'gpt-6.2-astra');
   assert.equal(await page.getByLabel('Side Chat effort', { exact: true }).inputValue(), 'high');
   assert.equal(await page.getByLabel('Side Chat speed', { exact: true }).inputValue(), 'standard');
   await page.getByLabel('Side Chat settings', { exact: true }).click();

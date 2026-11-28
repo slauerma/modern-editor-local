@@ -39,6 +39,7 @@ export function PdfReviewMode(props: Props) {
   const [offset, setOffset] = useState({ x: 0, y: 0 });
   const drag = useRef<{ x: number; y: number; left: number; top: number } | null>(null);
   const popup = useRef<HTMLElement>(null);
+  const opener = useRef<HTMLElement | null>(null), inspectButton = useRef<HTMLButtonElement>(null), scopeControl = useRef<HTMLSelectElement>(null);
   const [leftPosition, setLeftPosition] = useState<PdfPosition>(startPosition);
   const [positions, setPositions] = useState({ original: startPosition, proposed: startPosition });
   const [target, setTarget] = useState<PdfChangeTarget | null>(null), navigation = useRef(0);
@@ -89,35 +90,46 @@ export function PdfReviewMode(props: Props) {
     window.addEventListener('pdf-review-find', find);
     return () => window.removeEventListener('pdf-review-find', find);
   }, [visible]);
+  function openInspector() {
+    const focused = document.activeElement;
+    if (focused instanceof HTMLElement && focused !== document.body && !popup.current?.contains(focused)) opener.current = focused;
+    setOpen(true);
+    requestAnimationFrame(() => popup.current?.focus({ preventScroll: true }));
+  }
+  function closeInspector() {
+    if (!popup.current) return;
+    setOpen(false);
+    const target = [opener.current, inspectButton.current, scopeControl.current].find(element => element?.isConnected && !element.matches(':disabled') && element.getClientRects().length);
+    target?.focus({ preventScroll: true });
+  }
   function inspect(id: string, fromChange = false) {
     if (!fromChange) { setSelectedChange(null); setOwnerIds([]); }
-    props.onSelect(id); setOpen(true);
-    requestAnimationFrame(() => popup.current?.focus({ preventScroll: true }));
+    props.onSelect(id); openInspector();
   }
   function change(c: ComparisonChange, jump = false) {
     if (!fresh || !plan) return;
     const owners = pdfReviewOwners(c, session, plan);
     setSelectedChange(c); setOwnerIds(owners);
-    if (owners.length) { if (!scoped.has(owners[0])) setScopeId('all'); inspect(owners[0], true); } else setOpen(true);
+    if (owners.length) { if (!scoped.has(owners[0])) setScopeId('all'); inspect(owners[0], true); } else openInspector();
     if (jump && artifact?.build) setTarget({ buildId: artifact.build.id, id: c.id, requestId: ++navigation.current });
   }
   async function decide(ids: string[], decision: 'applied' | 'dismissed' | 'resolved', mode: 'individual' | 'bulk' = 'individual') {
     if (blocked || !ids.length) return;
-    if (await props.onDecide(ids, decision, mode)) setOpen(false);
+    if (await props.onDecide(ids, decision, mode)) closeInspector();
   }
   const extra = comments.filter(c => c.decision === 'open' && !session.comments.some(s => s.id === c.id)).length;
   return <section className="pdf-review-mode" hidden={!visible} aria-label="PDF review mode">
     <div className="pdf-review-commandbar">
       <button onClick={props.onClose}>Workspace</button>
       <button onClick={props.onOutline}>Outline</button>
-      <select aria-label="Review scope" value={scope.id} onChange={e => { setScopeId(e.target.value); setOpen(false); setSelectedChange(null); setOwnerIds([]); }}>
+      <select ref={scopeControl} aria-label="Review scope" value={scope.id} onChange={e => { setScopeId(e.target.value); setOpen(false); setSelectedChange(null); setOwnerIds([]); }}>
         {scopes.map(s => <option key={s.id} value={s.id}>{s.level > 2 ? '↳ ' : ''}{s.label}</option>)}
       </select>
       <select aria-label="PDF review comment" value={active && scoped.has(active.id) ? active.id : ''} onChange={e => { setSelectedChange(null); setOwnerIds([]); inspect(e.target.value); }}>
         <option value="" disabled>Suggestions ({scopedMembers.length})</option>
         {scopedMembers.map(c => <option key={c.id} value={c.id}>{c.decision === 'resolved' ? 'Resolved · ' : c.decision === 'dismissed' ? 'Rejected · ' : c.replacement === null ? 'Question · ' : c.decision === 'applied' ? 'Accepted · ' : 'Tentative · '}{c.title}</option>)}
       </select>
-      <button onClick={() => { setSelectedChange(null); setOwnerIds([]); const chosen = scopedMembers[scopedIndex] ?? scopedMembers[0]; if (chosen) inspect(chosen.id); }} disabled={!scopedMembers.length}>Inspect</button>
+      <button ref={inspectButton} onClick={() => { const chosen = scopedMembers[scopedIndex] ?? scopedMembers[0]; if (chosen) inspect(chosen.id); }} disabled={!scopedMembers.length}>Inspect</button>
       <div className="pdf-review-queue"><button aria-label="Previous review suggestion" disabled={scopedIndex <= 0} onClick={() => inspect(scopedMembers[scopedIndex - 1].id)}>‹</button><span>{scopedIndex < 0 ? '–' : scopedIndex + 1} / {scopedMembers.length}</span><button aria-label="Next review suggestion" disabled={!scopedMembers.length || scopedIndex >= scopedMembers.length - 1} onClick={() => inspect(scopedMembers[scopedIndex + 1].id)}>›</button></div>
       <button onClick={() => void decide(acceptIds, 'applied', 'bulk')} disabled={blocked || !acceptIds.length} title="Compile and apply applicable suggestions in this scope as one Undo action, even if only one remains. Suggestions with missing or changed passages are excluded.">Accept all applicable ({acceptIds.length})</button>
       <button onClick={() => void decide(remaining.map(c => c.id), 'dismissed', 'bulk')} disabled={blocked || !remaining.length} title="Reject remaining suggestions in this scope, even with missing passages. Kept in History; Undo restores the batch. Questions are retained.">Reject all remaining ({remaining.length})</button>
@@ -169,7 +181,7 @@ export function PdfReviewMode(props: Props) {
     </div>}
     {open && <section ref={popup} className={'pdf-review-inspector' + (expanded ? ' expanded' : '')} role="dialog" aria-label="PDF comment inspector" tabIndex={-1}
       style={expanded ? undefined : { transform: 'translate(' + offset.x + 'px,' + offset.y + 'px)' }}
-      onKeyDown={e => { if (e.key === 'Escape') { e.stopPropagation(); setOpen(false); } }}
+      onKeyDown={e => { if (e.key === 'Escape') { e.stopPropagation(); closeInspector(); } }}
       onFocusCapture={e => setEditing(e.target instanceof HTMLTextAreaElement || e.target instanceof HTMLInputElement)}
       onBlurCapture={e => { if (!e.currentTarget.contains(e.relatedTarget)) setEditing(false); }}>
       <div className="pdf-review-inspector-heading" onPointerDown={e => {
@@ -185,7 +197,7 @@ export function PdfReviewMode(props: Props) {
       }} onPointerUp={() => { drag.current = null; }}>
         <span>Comment{active ? ' · ' + (active.decision === 'open' ? 'Tentative' : active.decision === 'applied' ? 'Accepted' : active.decision === 'dismissed' ? 'Rejected' : 'Resolved') : ''}</span>
         <button aria-label={expanded ? 'Shrink inspector' : 'Expand inspector'} onClick={() => { setExpanded(v => !v); setOffset({ x: 0, y: 0 }); }}>{expanded ? 'Shrink' : 'Expand'}</button>
-        <button aria-label="Close inspector" onClick={() => setOpen(false)}>×</button>
+        <button aria-label="Close inspector" onClick={closeInspector}>×</button>
       </div>
       {ownerIds.length > 1 && <select aria-label="Comments in this change" value={active?.id ?? ownerIds[0]} onChange={e => props.onSelect(e.target.value)}>{ownerIds.map(id => <option key={id} value={id}>{members.find(c => c.id === id)?.title ?? id}</option>)}</select>}
       <div className="pdf-review-inspector-body">
@@ -199,7 +211,7 @@ export function PdfReviewMode(props: Props) {
         <button disabled={!active} onClick={props.onDiscuss}>Discuss</button>
         <button disabled={!props.canUndo || blocked} onClick={props.onUndo}>Undo</button>
         <button disabled={!active} onClick={() => active && props.onSource(active.id)}>Source</button>
-        <button onClick={() => setOpen(false)}>Back to PDFs</button>
+        <button onClick={closeInspector}>Back to PDFs</button>
       </div>
     </section>}
   </section>;

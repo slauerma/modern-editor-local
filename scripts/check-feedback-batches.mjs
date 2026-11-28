@@ -1,3 +1,4 @@
+import { editorWindowProbe } from './editor-window-probe.mjs';
 // Native feedback/review workflow. Model results are controlled; TeX and storage are real.
 // ME_FEEDBACK_FIXTURE may point to a private trial manifest; it is read only and copied.
 import fs from 'node:fs/promises';
@@ -39,7 +40,7 @@ codex.client.run=async(prompt,schema,progress,effort,fast,reader)=>{
 codex.planChanges=async(id,prompt)=>{probe.arrangements++;const p=JSON.parse(prompt);return{inspect:[],groups:p.changes.map(c=>({ids:[c.id],layout:'keep',summary:'Controlled trial explanation.'}))};};
 globalThis.__feedbackProbe=probe;globalThis.__feedbackProjects=projects;globalThis.__feedbackService=codex;globalThis.__feedbackCompiler=compiler;
 `;
-await build({entryPoints:[path.join(appRoot,'src/main/index.ts')],outfile:path.join(desktop,'dist/main.cjs'),bundle:true,platform:'node',format:'cjs',target:'node22',external:['electron'],plugins:[{name:'feedback-probe',setup(b){b.onLoad({filter:/src\/main\/index\.ts$/},async a=>({contents:await fs.readFile(a.path,'utf8')+injection,loader:'ts'}));}}]});
+await build({entryPoints:[path.join(appRoot,'src/main/index.ts')],outfile:path.join(desktop,'dist/main.cjs'),bundle:true,platform:'node',format:'cjs',target:'node22',external:['electron'],plugins: [editorWindowProbe(injection)]});
 const reader=await build({stdin:{contents:"import {EditorView} from '@codemirror/view';import {undoDepth} from '@codemirror/commands';window.feedbackRead=()=>{const v=EditorView.findFromDOM(document.querySelector('.source-pane .cm-content'));return{text:v.state.doc.toString(),undo:undoDepth(v.state)};};",resolveDir:appRoot},bundle:true,write:false,format:'iife',platform:'browser'});
 const hash=v=>createHash('sha256').update(v).digest('hex');
 const fixture=process.env.ME_FEEDBACK_FIXTURE ? JSON.parse(await fs.readFile(process.env.ME_FEEDBACK_FIXTURE,'utf8')):null;

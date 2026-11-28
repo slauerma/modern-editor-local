@@ -45,6 +45,9 @@ try {
   receipt.checks.push('Managed CLI version check reaches the real native binary without a model call');
   await installation.selectOption('custom');
   assert.equal(await panel.getByLabel('Codex executable', { exact: true }).inputValue(), setup.managedCodex.path);
+  await application.evaluate(({ dialog }, file) => { dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [file] }); }, setup.managedCodex.path);
+  await panel.getByRole('button', { name: 'Choose Codex executable', exact: true }).click();
+  await poll(() => panel.getByRole('button', { name: 'Save settings', exact: true }).isEnabled(), 'native executable selection');
   await panel.getByRole('button', { name: 'Save settings', exact: true }).click();
   await panel.getByText('Settings saved.', { exact: true }).waitFor();
   assert.equal((await page.evaluate(() => window.editor.getSetup())).settings.codexSource, 'custom');

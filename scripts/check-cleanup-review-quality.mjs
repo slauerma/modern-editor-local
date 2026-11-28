@@ -1,3 +1,4 @@
+import { editorWindowProbe } from './editor-window-probe.mjs';
 // Real Electron/IPC/storage with synthetic papers and controlled review replies.
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -34,10 +35,10 @@ codex.client.run=async(prompt,schema,progress,effort,fast,reader)=>{
  finally{await reader.cancel();probe.publish=null;probe.stop=null;}
 };
 codex.client.cancel=async()=>{probe.stop?.();};
-CodexClient.prototype.listModels=async()=>[{id:'gpt-6.1-sol',name:'GPT-6.1 Sol',isDefault:true,efforts:['low','medium','high','xhigh','max','ultra'],fast:true,images:true}];
+CodexClient.prototype.listModels=async()=>[{id:'gpt-6.2-sol',name:'GPT-6.2 Sol',isDefault:true,efforts:['low','medium','high','xhigh','max','ultra'],fast:true,images:true}];
 globalThis.__qualityProbe=probe;`;
 await build({ entryPoints: [path.join(repo, 'src/main/index.ts')], outfile: path.join(copy, 'dist/main.cjs'), bundle: true, platform: 'node', format: 'cjs', target: 'node22', external: ['electron'],
- plugins: [{ name: 'quality-probe', setup(b) { b.onLoad({ filter: /src\/main\/index\.ts$/ }, async a => ({ contents: await fs.readFile(a.path, 'utf8') + injection, loader: 'ts' })); } }] });
+ plugins: [editorWindowProbe(injection)] });
 const accessor = await build({ stdin: { contents: "import {EditorView} from '@codemirror/view';const view=()=>EditorView.findFromDOM(document.querySelector('.source-pane .cm-content'));window.readSource=()=>view().state.doc.toString();window.replaceSource=text=>view().dispatch({changes:{from:0,to:view().state.doc.length,insert:text}});", resolveDir: repo }, bundle: true, write: false, format: 'iife', platform: 'browser' });
 const receipt = { runDirectory: root, synthetic: true, liveCodex: false, checks: [], rendererErrors: [], processes: [] };
 let app, page;

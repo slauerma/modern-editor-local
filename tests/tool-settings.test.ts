@@ -17,15 +17,20 @@ async function fixture() {
   const script = `#!/usr/bin/env node\nimport fs from 'node:fs'; import path from 'node:path';\nconst name=path.basename(process.argv[1]); fs.writeFileSync(path.join(process.cwd(),name+'-probe.json'),JSON.stringify({args:process.argv.slice(2),secret:process.env.TEST_SETUP_SECRET??null,home:process.env.HOME}));\nconsole.log(name==='codex'?'codex-cli ${verifiedCodexVersions[0]}':name+' version 1.2.3');\n`;
   for (const tool of ['codex', 'latexmk', 'pdflatex', 'lualatex', 'xelatex', 'kpsewhich', 'synctex']) await fs.writeFile(path.join(bin, tool), script, { mode: 0o700 });
   const settings = { codexPath: path.join(bin, 'codex'), latexmkPath: path.join(bin, 'latexmk'), codexModel: 'gpt-6.1-sol' };
-  return { root, bin, runtime, settings, service: new ToolSettingsService(runtime, 1500) };
+  const service = new ToolSettingsService(runtime, 1500);
+  await service.choose('codex', async () => settings.codexPath);
+  await service.choose('latexmk', async () => settings.latexmkPath);
+  return { root, bin, runtime, settings, service };
 }
 test('reset defaults resolve the managed CLI against this installation and match a fresh profile', async () => {
   const f = await fixture(), appDirectory = path.join(f.root, 'another-editor');
   const service = new ToolSettingsService(f.runtime, 1500, appDirectory);
   const defaults = service.defaults();
   assert.equal(defaults.codexPath, managedCodexLocation(appDirectory).path);
-  assert.equal(defaults.codexModel, 'gpt-6.1-sol');
+  assert.equal(defaults.codexModel, 'gpt-6.2-sol');
   assert.deepEqual((await service.load()).settings, defaults);
+  await service.choose('codex', async () => f.settings.codexPath);
+  await service.choose('latexmk', async () => f.settings.latexmkPath);
   await service.save({ ...f.settings, codexModel: 'gpt-6-sol' });
   assert.deepEqual(service.defaults(), defaults);
   assert.equal((await service.load()).settings.codexModel, 'gpt-6-sol');
@@ -36,7 +41,7 @@ test('tool settings preserve the previous readable file when a new path is missi
   await f.service.save(f.settings); const before = await fs.readFile(f.service.file);
   await assert.rejects(f.service.save({ ...f.settings, codexPath: 'relative/codex' }), /absolute executable/);
   await assert.rejects(f.service.save({ ...f.settings, latexmkPath: path.join(f.bin, 'missing') }));
-  await assert.rejects(f.service.save({ ...f.settings, codexPath: f.bin }), /executable file/);
+  await assert.rejects(f.service.choose('codex', async () => f.bin), /executable file/);
   const locked = path.join(f.bin, 'not-executable'); await fs.writeFile(locked, 'text', { mode: 0o600 });
   await assert.rejects(f.service.save({ ...f.settings, codexPath: locked }));
   assert.deepEqual(await fs.readFile(f.service.file), before);
@@ -48,6 +53,7 @@ test('corrupt settings are preserved and surfaced, and linked TeX binaries keep 
   const loaded = await f.service.load(); assert.equal(loaded.notices.length, 1);
   assert.deepEqual(loaded.settings, defaultToolSettings); assert.equal(await fs.readFile(f.service.file, 'utf8'), '{unreadable');
   const link = path.join(f.bin, 'linked-latexmk'); await fs.symlink(f.settings.latexmkPath, link);
+  await f.service.choose('latexmk', async () => link);
   await f.service.save({ ...f.settings, latexmkPath: link });
   assert.equal((await f.service.load()).settings.latexmkPath, link);
 });
@@ -56,9 +62,9 @@ test('legacy settings remain readable and an explicit model persists without cha
   const f = await fixture();
   const legacy = JSON.stringify({ codexPath: f.settings.codexPath, latexmkPath: f.settings.latexmkPath });
   await fs.writeFile(f.service.file, legacy);
-  assert.equal((await f.service.load()).settings.codexModel, 'gpt-6.1-sol');
+  assert.equal((await f.service.load()).settings.codexModel, 'gpt-6.2-sol');
   assert.equal(await fs.readFile(f.service.file, 'utf8'), legacy);
-  for (const codexModel of ['gpt-6-sol', 'gpt-6-luna', null]) {
+  for (const codexModel of ['gpt-6.2-astra', 'gpt-6.1-sol', 'gpt-6-sol', 'gpt-6-luna', null]) {
     const next = { ...f.settings, codexModel };
     await f.service.save(next);
     assert.deepEqual((await f.service.load()).settings, next);
@@ -73,6 +79,7 @@ test('TeX settings can be corrected when the unchanged Codex executable is unava
   await fs.unlink(f.settings.codexPath);
   const moved = path.join(f.bin, 'moved-latexmk'); await fs.copyFile(f.settings.latexmkPath, moved); await fs.chmod(moved, 0o700);
   const next = { ...f.settings, latexmkPath: moved };
+  await f.service.choose('latexmk', async () => moved);
   assert.deepEqual(await f.service.save(next), next);
   assert.deepEqual((await f.service.load()).settings, next);
   await assert.rejects(fs.access(path.join(f.runtime, 'setup-check'))); // Saving launches no executable.
@@ -86,6 +93,7 @@ test('Codex settings can be corrected when the unchanged TeX executable is unava
   await fs.unlink(f.settings.latexmkPath);
   const moved = path.join(f.bin, 'moved-codex'); await fs.copyFile(f.settings.codexPath, moved); await fs.chmod(moved, 0o700);
   const next = { ...f.settings, codexPath: moved };
+  await f.service.choose('codex', async () => moved);
   assert.deepEqual(await f.service.save(next), next);
   assert.deepEqual((await f.service.load()).settings, next);
   await assert.rejects(fs.access(path.join(f.runtime, 'setup-check')));
@@ -192,4 +200,80 @@ test('live services refuse executable changes during work and retain existing PD
     assert.equal(Buffer.from(await compiler.pdf(build.id)).subarray(0, 5).toString(), '%PDF-');
     assert.equal(await fs.readFile(path.join(paper, 'main.tex'), 'utf8'), 'Original source');
   } finally { await compiler.stop(); }
+});
+
+test('unselected executable paths are rejected before any probe, settings write or launch', async t => {
+  const f = await fixture(); t.after(() => fs.rm(f.root, { recursive: true, force: true }));
+  f.service.discardSelections();
+  const before = await f.service.load();
+  const operations: ((input: unknown) => Promise<unknown>)[] = [f.service.authorize.bind(f.service), f.service.check.bind(f.service), f.service.save.bind(f.service)];
+  for (const operation of operations) {
+    await assert.rejects(operation(f.settings), /Use Choose/);
+    await assert.rejects(operation({ ...before.settings, latexmkPath: f.settings.latexmkPath }), /Use Choose/);
+  }
+  assert.deepEqual(await f.service.load(), before);
+  await assert.rejects(fs.access(f.service.file), { code: 'ENOENT' });
+  await assert.rejects(fs.access(path.join(f.runtime, 'setup-check')), { code: 'ENOENT' });
+});
+
+test('native selections authorize the exact tool, not another executable or a directory', async t => {
+  const f = await fixture(); t.after(() => fs.rm(f.root, { recursive: true, force: true }));
+  f.service.discardSelections();
+  const defaults = (await f.service.load()).settings;
+  assert.equal(await f.service.choose('latexmk', async () => f.settings.latexmkPath), f.settings.latexmkPath);
+  await f.service.authorize({ ...defaults, latexmkPath: f.settings.latexmkPath });
+  await assert.rejects(f.service.authorize({ ...defaults, codexSource: 'custom', codexPath: f.settings.latexmkPath }), /Use Choose/);
+  await assert.rejects(f.service.authorize({ ...defaults, latexmkPath: path.join(f.bin, 'pdflatex') }), /Use Choose/);
+  await assert.rejects(f.service.choose('codex', async () => 'relative/codex'), /absolute executable/);
+  await assert.rejects(f.service.choose('codex', async () => f.bin), /executable file/);
+  const plain = path.join(f.bin, 'plain'); await fs.writeFile(plain, 'text', { mode: 0o600 });
+  await assert.rejects(f.service.choose('codex', async () => plain));
+  await assert.rejects(f.service.authorize({ ...defaults, codexSource: 'custom', codexPath: plain }), /Use Choose/);
+});
+
+test('cancelled pickers keep earlier selections, but discard revokes them and a late picker cannot restore them', async t => {
+  const f = await fixture(); t.after(() => fs.rm(f.root, { recursive: true, force: true }));
+  assert.equal(await f.service.choose('codex', async () => null), null);
+  await f.service.authorize(f.settings);
+  let finish!: (file: string) => void;
+  const pending = f.service.choose('codex', () => new Promise(resolve => { finish = resolve; }));
+  f.service.discardSelections(); finish(f.settings.codexPath);
+  assert.equal(await pending, null);
+  await assert.rejects(f.service.authorize(f.settings), /Use Choose/);
+  await assert.rejects(fs.access(f.service.file), { code: 'ENOENT' });
+});
+
+test('save persists only the chosen settings, revokes unused choices and survives service restart', async t => {
+  const f = await fixture(); t.after(() => fs.rm(f.root, { recursive: true, force: true }));
+  const alternate = path.join(f.bin, 'alternate-codex'); await fs.copyFile(f.settings.codexPath, alternate);
+  await f.service.choose('codex', async () => alternate);
+  const selected = { ...f.settings, codexSource: 'custom' as const };
+  await f.service.save(selected);
+  await f.service.authorize(selected);
+  await assert.rejects(f.service.authorize({ ...selected, codexPath: alternate }), /Use Choose/);
+  f.service.discardSelections();
+  const restarted = new ToolSettingsService(f.runtime);
+  assert.deepEqual(await restarted.authorize(selected), selected);
+  assert.deepEqual((await restarted.load()).settings, selected);
+  await assert.rejects(restarted.authorize({ ...selected, codexPath: alternate }), /Use Choose/);
+});
+
+test('a failed settings write keeps the native selections for retry without applying them', async t => {
+  const f = await fixture(); t.after(() => fs.rm(f.root, { recursive: true, force: true }));
+  await fs.mkdir(f.service.file);
+  await assert.rejects(f.service.save(f.settings));
+  assert((await fs.stat(f.service.file)).isDirectory());
+  assert.deepEqual(await f.service.authorize(f.settings), f.settings);
+  await fs.rmdir(f.service.file);
+  assert.deepEqual(await f.service.save(f.settings), f.settings);
+});
+
+test('managed settings ignore a supplied executable path and cannot silently become custom', async t => {
+  const f = await fixture(); t.after(() => fs.rm(f.root, { recursive: true, force: true }));
+  f.service.discardSelections();
+  const defaults = f.service.defaults();
+  assert.deepEqual(await f.service.authorize({ ...defaults, codexPath: f.settings.codexPath }), defaults);
+  await assert.rejects(f.service.authorize({ ...defaults, codexSource: 'custom' }), /Use Choose/);
+  await f.service.save({ ...f.settings, codexSource: 'managed', latexmkPath: defaults.latexmkPath });
+  assert.equal((await f.service.load()).settings.codexPath, defaults.codexPath);
 });

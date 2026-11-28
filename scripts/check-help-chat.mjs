@@ -1,3 +1,4 @@
+import { editorWindowProbe } from './editor-window-probe.mjs';
 // Isolated Electron regression: real UI, IPC and persistence; synthetic paper,
 // screenshots and controlled Codex responses. No account or network request.
 // Run after the build. An existing Playwright install can be selected explicitly.
@@ -21,7 +22,7 @@ await fs.writeFile(path.join(copy, 'package.json'), JSON.stringify({ name: 'help
 const probeFile=path.join(root,'chat-probe.json');
 const injection = `
 const chatProbe={requests:[],pending:null,compileAttempts:0};
-ipcMain.removeHandler('setup:models');ipcMain.handle('setup:models',()=>[{id:'gpt-6.1-sol',name:'GPT-6.1 Sol',efforts:['low','medium','high','xhigh','max','ultra'],images:true,fast:true,isDefault:false},{id:'test-smart',name:'Test Smart',efforts:['low','medium','high','xhigh','max','ultra'],images:true,fast:true,isDefault:true},{id:'test-quick',name:'Test Quick',efforts:['low','medium'],images:true,fast:false,isDefault:false}]);
+handlers.set('setup:models',()=>[{id:'gpt-6.2-sol',name:'GPT-6.2 Sol',efforts:['low','medium','high','xhigh','max','ultra'],images:true,fast:true,isDefault:false},{id:'test-smart',name:'Test Smart',efforts:['low','medium','high','xhigh','max','ultra'],images:true,fast:true,isDefault:true},{id:'test-quick',name:'Test Quick',efforts:['low','medium'],images:true,fast:false,isDefault:false}]);
 const probePath=${JSON.stringify(probeFile)};
 function writeChatProbe(){
   const fs=require('node:fs');
@@ -37,7 +38,7 @@ chatClient.cancel=chatClient.stop=async()=>{const p=chatProbe.pending;chatProbe.
 compiler.compile=async()=>{chatProbe.compileAttempts++;writeChatProbe();throw new Error('Unexpected compilation from chat');};
 globalThis.__chatProbe=chatProbe;globalThis.__writeChatProbe=writeChatProbe;writeChatProbe();
 `;
-await build({ entryPoints: [path.join(appRoot,'src/main/index.ts')], outfile: path.join(copy,'dist/main.cjs'), bundle: true, platform:'node', format:'cjs', target:'node22', external:['electron'], plugins:[{name:'synthetic-chat',setup(b){b.onLoad({filter:/src\/main\/index\.ts$/},async a=>({contents:await fs.readFile(a.path,'utf8')+injection,loader:'ts'}));}}] });
+await build({ entryPoints: [path.join(appRoot,'src/main/index.ts')], outfile: path.join(copy,'dist/main.cjs'), bundle: true, platform:'node', format:'cjs', target:'node22', external:['electron'], plugins: [editorWindowProbe(injection)] });
 const reader = await build({ stdin:{contents:"import {EditorView} from '@codemirror/view';window.editorViewForTest=element=>EditorView.findFromDOM(element);",resolveDir:appRoot},bundle:true,write:false,format:'iife',platform:'browser' });
 const source = '\\documentclass{article}\n\\begin{document}\nThe allocation are monotone.\nThis synthetic paper has no private content.\n\\end{document}\n';
 const file = path.join(root,'main.tex'); await fs.writeFile(file,source);
@@ -87,9 +88,9 @@ try{
   await page.keyboard.press('Escape');assert(await button('Expand Side Chat').isVisible());
   await button('Expand Side Chat').click();await withinWindow();assert.equal(await question().inputValue(),'Keep this while moving the chat.');
   await resetPlacement();assert.deepEqual(await drawer().boundingBox(),initialBounds);
-  await openSettings();await page.getByLabel('Side Chat model',{exact:true}).selectOption('test-smart');await openSettings();await page.getByLabel('Side Chat effort',{exact:true}).selectOption('ultra');await page.getByLabel('Side Chat speed',{exact:true}).selectOption('fast');
-  await openSettings();await page.getByLabel('Side Chat model',{exact:true}).selectOption('test-quick');assert.equal(await page.getByLabel('Side Chat effort',{exact:true}).inputValue(),'medium');assert.equal(await page.getByLabel('Side Chat speed',{exact:true}).inputValue(),'standard');assert.equal(await page.getByLabel('Side Chat effort',{exact:true}).locator('option[value=high]').count(),0);assert(await page.getByLabel('Side Chat speed',{exact:true}).locator('option[value=fast]').evaluate(option=>option.disabled));
-  await openSettings();await page.getByLabel('Side Chat model',{exact:true}).selectOption('test-smart');await openSettings();await page.getByLabel('Side Chat effort',{exact:true}).selectOption('ultra');await page.getByLabel('Side Chat speed',{exact:true}).selectOption('fast');
+  await openSettings();await page.getByLabel('Side Chat answer model',{exact:true}).selectOption('test-smart');await openSettings();await page.getByLabel('Side Chat effort',{exact:true}).selectOption('ultra');await page.getByLabel('Side Chat speed',{exact:true}).selectOption('fast');
+  await openSettings();await page.getByLabel('Side Chat answer model',{exact:true}).selectOption('test-quick');assert.equal(await page.getByLabel('Side Chat effort',{exact:true}).inputValue(),'medium');assert.equal(await page.getByLabel('Side Chat speed',{exact:true}).inputValue(),'standard');assert.equal(await page.getByLabel('Side Chat effort',{exact:true}).locator('option[value=high]').count(),0);assert(await page.getByLabel('Side Chat speed',{exact:true}).locator('option[value=fast]').evaluate(option=>option.disabled));
+  await openSettings();await page.getByLabel('Side Chat answer model',{exact:true}).selectOption('test-smart');await openSettings();await page.getByLabel('Side Chat effort',{exact:true}).selectOption('ultra');await page.getByLabel('Side Chat speed',{exact:true}).selectOption('fast');
   await check('Drag, edge/corner resize, keyboard placement, collapse, reachable bottom menu and reset retain the unsent question');
   await ask('Which version is running, and how can I compile?');let request=await lastRequest();assert.equal(request.prompt.application.version,version);assert(request.prompt.application.documentation.includes('Command+T'));assert(!request.prompt.source);assert.equal(request.model,'test-smart');assert.equal(request.effort,'ultra');assert.equal(request.fast,true);assert.deepEqual(request.prompt.requestSettings,{model:'test-smart',effort:'ultra',speed:'Fast'});
   await dragControl(button('Move Side Chat'),-140,30);await button('Collapse Side Chat').click();
@@ -120,6 +121,22 @@ try{
   await check('Paper effort uses the catalog and saves Extra high independently of Side Chat Ultra');
   await page.getByRole('button',{name:'Codex Side Chat',exact:true}).click();assert.equal(await scope().inputValue(),'paper');assert.equal(await drawer().locator('.chat-turn').count(),0);
   await question().fill('Keep this paper question.');await pasteScreenshot(image,'Unsent paper.png');await drawer().getByAltText('Unsent paper.png').waitFor();await scope().selectOption('editor');assert.equal(await question().inputValue(),'Keep this unsent question.');await scope().selectOption('paper');assert.equal(await question().inputValue(),'Keep this paper question.');assert(await drawer().getByAltText('Unsent paper.png').isVisible());await button('Remove Unsent paper.png').click();await check('Switching conversations preserves separate unsent messages and attachments');
+  await openContext();
+  const paperContext = drawer().getByLabel('Paper context'), includeComment = drawer().getByLabel('Current comment and recent discussion');
+  const includeReferences = drawer().getByLabel('Read full draft and enabled folders/references as needed'), includeErrors = drawer().getByLabel('Latest error and compilation details');
+  await paperContext.selectOption('none'); await includeComment.uncheck(); await includeErrors.check();
+  await button('Preview what is sent').click();
+  const prepared = drawer().locator('.chat-prepared pre');
+  const beforeSwitch = JSON.parse(await prepared.innerText());
+  assert(!beforeSwitch.source && !beforeSwitch.comment && !await includeReferences.isChecked());
+  await scope().selectOption('editor'); await scope().selectOption('paper'); await openContext();
+  assert.equal(await question().inputValue(),'Keep this paper question.');
+  assert.equal(await paperContext.inputValue(),'none'); assert(!await includeComment.isChecked()); assert(!await includeReferences.isChecked()); assert(await includeErrors.isChecked());
+  await button('Preview what is sent').click();
+  const afterSwitch = JSON.parse(await prepared.innerText());
+  assert(!afterSwitch.source && !afterSwitch.comment); assert.equal(afterSwitch.references, beforeSwitch.references);
+  await paperContext.selectOption('draft'); await includeComment.check(); await includeReferences.check(); await includeErrors.uncheck();
+  await check('Returning to a paper chat keeps its unsent question and the chosen source, comment, reference and diagnostic scope');
   await ask('Improve the grammar of the first sentence.');request=await lastRequest();assert.equal(request.prompt.source.text,source);assert(!request.prompt.diagnostics);assert.equal(request.model,'test-smart');assert.equal(request.effort,'ultra');assert.equal(request.fast,true);await complete(answer);assert.equal(await buffer(),source);assert.equal(await drawer().locator('.chat-suggestion').count(),1);await shot('03-paper-proposal');
   await button('Add comment').click();assert(await drawer().isVisible());await poll(()=>button('Added to Comments').isDisabled(),'individual addition remains visible');await button('Close Codex Side Chat').click();assert.equal(await buffer(),source);await page.getByRole('button',{name:'Edit',exact:true}).click();assert.equal(await page.getByLabel('Proposed replacement',{exact:true}).inputValue(),answer.suggestion.replacement);
   await application.evaluate(({Menu,BrowserWindow})=>{const item=Menu.getApplicationMenu().items.find(x=>x.label==='Edit').submenu.items.find(x=>x.label==='Undo');item.click(item,BrowserWindow.getAllWindows()[0],{});});await poll(()=>page.getByLabel('Proposed replacement',{exact:true}).count().then(n=>n===0),'undo added comment');await check('Adding a visible proposal is undoable and never changes source');
@@ -159,7 +176,7 @@ try{
   await button('Resize Side Chat').focus();for(let i=0;i<(restoredPlacement.height-420)/10;i++)await page.keyboard.press('ArrowDown');
   await application.evaluate(({BrowserWindow})=>BrowserWindow.getAllWindows()[0].setContentSize(960,640));await withinWindow();await question().scrollIntoViewIfNeeded();await shot('04-minimum-window');
   const bounds=await question().boundingBox();assert(bounds&&bounds.y>=0&&bounds.y+bounds.height<=640);await check('Question remains accessible at minimum window size');
-  await close();await launch();await page.getByRole('button',{name:'Codex Side Chat',exact:true}).click();assert.deepEqual(await drawer().boundingBox(),restoredPlacement);assert.equal(await page.getByLabel('Side Chat model',{exact:true}).inputValue(),'test-smart');assert.equal(await page.getByLabel('Side Chat effort',{exact:true}).inputValue(),'ultra');assert.equal(await page.getByLabel('Side Chat speed',{exact:true}).inputValue(),'fast');
+  await close();await launch();await page.getByRole('button',{name:'Codex Side Chat',exact:true}).click();assert.deepEqual(await drawer().boundingBox(),restoredPlacement);assert.equal(await page.getByLabel('Side Chat answer model',{exact:true}).inputValue(),'test-smart');assert.equal(await page.getByLabel('Side Chat effort',{exact:true}).inputValue(),'ultra');assert.equal(await page.getByLabel('Side Chat speed',{exact:true}).inputValue(),'fast');
   if(await scope().inputValue()==='editor'){await button('Close Codex Side Chat').click();await openPaper();
   await page.getByRole('button',{name:'Actions ▾',exact:true}).click();
   await page.locator('summary').filter({hasText:/^Codex effort ·/}).click();

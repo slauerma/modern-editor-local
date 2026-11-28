@@ -28,7 +28,7 @@ const HASH = /^[a-f0-9]{64}$/, HISTORY_MARKER = 'legacy-history-imports.json';
 type LegacyVersion = { hash: string; bytes: Buffer; modified: Date };
 function legacyHistoryOwner(value: any): { owner: string; hashes: string[] } | null {
   const review = reviewSchema.safeParse(value?.review ?? value);
-  if (!review.success || !HASH.test(review.data.sourceHash) || review.data.rootFile !== path.basename(review.data.rootFile) || !/\.tex$/i.test(review.data.rootFile)) return null;
+  if (!review.success || !HASH.test(review.data.sourceHash) || review.data.rootFile !== path.basename(review.data.rootFile) || !/\.(tex|txt)$/i.test(review.data.rootFile)) return null;
   if (value.review !== undefined) {
     if (value.schemaVersion !== 1 || typeof value.text !== 'string' || value.text.length > 2_000_000 || !HASH.test(value.baseDiskHash) || value.revision !== undefined && (!Number.isSafeInteger(value.revision) || value.revision < 0)) return null;
     return { owner: review.data.rootFile, hashes: [value.baseDiskHash, review.data.sourceHash, digest(value.text)] };
@@ -38,7 +38,7 @@ function legacyHistoryOwner(value: any): { owner: string; hashes: string[] } | n
 
 // Legacy backups have no owner field. A filename alone is insufficient: require
 // a valid root-owned review/recovery record AND verify the backup's exact bytes.
-async function legacyVersions(legacy: string, name: string, notices: string[]): Promise<LegacyVersion[]> {
+export async function legacyVersions(legacy: string, name: string, notices: string[]): Promise<LegacyVersion[]> {
   const result: LegacyVersion[] = [], own = new Set<string>(), known = new Set<string>();
   let records = 0, inspectedEntries = 0, metadataBytes = 0, sourceBytes = 0;
   try {

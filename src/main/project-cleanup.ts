@@ -4,9 +4,20 @@ import { randomUUID } from 'node:crypto';
 import { documentStatePath } from './document-state.ts';
 import { atomicWrite, digest, normalize, readRegularFile } from './files.ts';
 import type { ProjectService } from './project-service.ts';
+import { legacyContextFiles } from './recent-projects.ts';
 import type { CleanupFile, CleanupPreview, CleanupResult, CleanupMode } from '../shared/project-cleanup.ts';
+import { readBuildRecord, assertBuildRecord, buildRecordsRoot } from './build-records.ts';
 
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
+const uuidName = UUID.source.slice(1, -1);
+const paperStateFiles = new Map<string, RegExp>([
+  ['recovery', new RegExp(`^(?:session|save|conflict-(?:[a-f0-9]{64}|${uuidName})-(?:session|save))\\.json$`)],
+  ['reviews', new RegExp(`^(?:(?:codex|codex-batch|reply|preamble|result|received|rejected)-${uuidName}\\.json|rejected-${uuidName}\\.txt)$`)],
+  ['backups', /^source-[a-f0-9]{64}\.tex$/],
+  ['comparison-versions', /^baseline-[a-f0-9]{64}\.json$/],
+  ['comparison-checkpoints', new RegExp(`^(?:index|${uuidName})\\.json$`)],
+  ['feedback', new RegExp(`^(?:\\d{17}-)?${uuidName}\\.json$`)]
+]);
 const LIMIT = 512 * 1024 * 1024, TOTAL = 2 * 1024 * 1024 * 1024, COUNT = 10000;
 type Identity = { dev: number; ino: number };
 type Stamp = Identity & { size: number; mtimeMs: number; ctimeMs: number };
@@ -32,7 +43,7 @@ export class ProjectCleanup {
   cancel() { if (this.running) throw new Error('Cleanup is already finishing.'); this.plan = null; }
   private async collect(p: CleanupTarget, mode: CleanupMode, before: number): Promise<Inventory> {
     if (!path.isAbsolute(p.path) || p.name !== path.basename(p.path) || !/\.(tex|txt)$/i.test(p.name)) throw new Error('Invalid paper identity.');
-    const home = documentStatePath(p.path), key = digest(p.path);
+    const home = documentStatePath(p.path);
     const files: File[] = [], directories: Inventory['directories'] = [], parents = new Map<string, Identity>(), kept: CleanupPreview['kept'] = [];
     let bytes = 0, inspected = 0;
     const keep = (file: string, reason: string) => kept.push({ path: file, reason });
@@ -91,13 +102,26 @@ export class ProjectCleanup {
     if (await statOrNull(home)) {
       const identity = await json(path.join(home, 'document.json'));
       if (identity.schemaVersion !== 1 || identity.rootFile !== p.name) throw new Error(`Cannot verify this paper's editing data: ${home}`);
-      const rootFiles = new Set(['document.json', 'review.json', 'settings.json', 'workspace.json', 'baseline.json', 'session-start.json', 'change-journal.json', 'save-checkpoints.json', 'legacy-history-imports.json']);
-      const folders = new Set(['recovery', 'reviews', 'backups', 'comparison-versions', 'comparison-checkpoints', 'feedback']);
-      await tree(home, 'Comments, paper settings, recovery and editing history', (rel, dir) => dir ? folders.has(rel) : !rel.includes('/') ? rootFiles.has(rel) || /^workspace-invalid-[a-f0-9]{64}\.json$/.test(rel) : folders.has(rel.split('/')[0]) && /^[^/]+\/[^/]+\.(json|tex|txt)$/.test(rel));
+      const rootFiles = new Set(['document.json', 'review.json', 'settings.json', 'workspace.json', 'baseline.json', 'session-start.json', 'change-journal.json', 'save-checkpoints.json', 'legacy-history-imports.json', 'section-review.json']);
+      await tree(home, 'Comments, paper settings, recovery and editing history', (rel, dir) => {
+        if (dir) return paperStateFiles.has(rel);
+        const [folder, name] = rel.split('/');
+        return name ? paperStateFiles.get(folder)?.test(name) === true : rootFiles.has(rel) || /^workspace-invalid-[a-f0-9]{64}\.json$/.test(rel);
+      });
+    }
+    const guidance = path.join(this.runtime, 'paper-guidance', digest(p.path) + '.json');
+    if (await statOrNull(guidance)) {
+      if ((await json(guidance)).paper !== p.path) throw new Error(`Cannot verify ownership of saved guidance confirmation: ${guidance}`);
+      await add(guidance, 'Local confirmation of this paper’s instructions');
+    }
+    const parent = path.dirname(p.path), folder = { path: parent, ...parents.get(parent)! };
+    const owner = await this.projects.recentProjects.contextOwner(p.path, folder), key = digest(owner);
+    if (owner !== p.path) for (const file of await legacyContextFiles(this.runtime, p.path)) {
+      keep(file, 'Earlier context at this path could not be matched to this folder and is kept.');
     }
     const chat = path.join(this.runtime, 'help-chats', key + '.json');
     if (await statOrNull(chat)) {
-      if ((await json(chat)).owner !== p.path) throw new Error(`Cannot verify Side Chat ownership: ${chat}`);
+      if ((await json(chat)).owner !== owner) throw new Error(`Cannot verify Side Chat ownership: ${chat}`);
       await add(chat, 'Side Chat, suggestions and attached screenshots');
     }
     const conversations = path.join(this.runtime, 'review-conversations', key);
@@ -107,14 +131,20 @@ export class ProjectCleanup {
         if (name === 'active.json') { await add(file, 'Active review conversation pointer'); continue; }
         if (!UUID.test(name)) { keep(file, 'Unrecognized conversation item; left untouched.'); continue; }
         const meta = await json(path.join(file, 'conversation.json'));
-        if (meta.owner !== p.path || meta.id !== name) throw new Error(`Cannot verify review conversation ownership: ${file}`);
+        if (meta.owner !== owner || meta.id !== name) throw new Error(`Cannot verify review conversation ownership: ${file}`);
         await tree(file, 'Review conversation and saved exchanges', (rel, dir) => !dir && (rel === 'conversation.json' || /^turn-[a-f0-9-]{36}\.json$/.test(rel)));
       }
+    }
+    const bindings = path.join(this.runtime, 'review-thread-owners');
+    if (await statOrNull(bindings)) for (const name of await entries(bindings)) {
+      if (!/^[a-f0-9]{64}\.json$/.test(name)) continue;
+      const file = path.join(bindings, name);
+      if ((await json(file)).paper === key) await add(file, 'Paper review conversation ownership');
     }
     const refs = path.join(this.runtime, 'reference-folders'), registry = path.join(refs, key + '.json');
     if (await statOrNull(registry)) {
       const record = await json(registry);
-      if (record.paper !== p.path || !Array.isArray(record.roots)) throw new Error(`Cannot verify reference ownership: ${registry}`);
+      if (record.paper !== owner || !Array.isArray(record.roots)) throw new Error(`Cannot verify reference ownership: ${registry}`);
       await add(registry, 'Reference choices and folder permission');
       for (const root of record.roots) if (root.kind === 'paste') {
         const file = path.join(refs, key + '-' + root.id + '.txt');
@@ -131,18 +161,16 @@ export class ProjectCleanup {
       for (const name of await entries(builds)) {
         const dir = path.join(builds, name);
         if (!UUID.test(name)) { keep(dir, 'Shared or unrecognized build data; kept.'); continue; }
-        // New builds record the owner even on failure. Older successful builds
-        // can be attributed by their PDF snapshot; old unowned builds stay put.
-        let owner: unknown;
-        try {
-          const marker = await json(path.join(dir, '.editor-build.json'));
-          if (marker.schemaVersion !== 1 || marker.id !== name) throw new Error('Invalid build marker');
-          owner = marker.owner;
-          if (!owner) { const snapshot = await json(path.join(dir, '.editor-pdf-snapshot.json')); if (snapshot.schemaVersion === 1 && snapshot.build?.id === name) owner = snapshot.owner; }
-        } catch { keep(dir, 'Build ownership could not be verified; kept.'); continue; }
-        if (owner === p.path) {
+        // Compiler-created markers never authorize cleanup, including legacy
+        // markers. Only main-owned records bound to this directory may do so.
+        let record;
+        try { record = await readBuildRecord(builds, name); }
+        catch { keep(dir, 'Build ownership could not be verified; kept.'); continue; }
+        if (record.marker.owner === p.path) {
           const start = files.length, directoryStart = directories.length;
           await tree(dir, 'Temporary compilation copy, PDF and build logs', () => true);
+          await tree(record.records.path, 'ME build ownership, captured log and PDF restoration snapshot', (rel, directory) => !directory && ['.editor-build.json', 'editor-build.log', '.editor-pdf-snapshot.json', '.editor-original-source.tex'].includes(rel));
+          await assertBuildRecord(record);
           if (mode === 'temporary' && (files.slice(start).some(f => f.stamp.mtimeMs >= before) || !files.slice(start).length)) {
             bytes -= files.slice(start).reduce((n, f) => n + f.bytes, 0); files.splice(start); directories.splice(directoryStart);
             keep(dir, 'Recent or empty build; kept. Temporary cleanup only clears complete builds older than the chosen date.');
@@ -151,9 +179,10 @@ export class ProjectCleanup {
         else keep(dir, 'Build for another paper or without a verified owner; kept.');
       }
     }
+    keep(buildRecordsRoot(builds), 'Only the listed verified build records are cleared. Unmatched or legacy records are kept.');
     keep(path.join(path.dirname(p.path), '.modern-editor'), 'Other papers and legacy/shared records are kept. The reset identity prevents old records from being imported again.');
-    for (const name of ['debugging', 'usage', 'codex-context', 'chat-context', 'cleanup-archives']) keep(path.join(this.runtime, name), 'Shared diagnostics, usage, protocol state or recovery archives are outside per-paper cleanup.');
-    keep(this.runtime, 'Global model/compiler settings and sign-in are kept. Codex CLI conversation storage outside ME is not erased.');
+    for (const name of ['debugging', 'usage', 'codex-context', 'chat-context', 'codex-home', 'setup-sign-in', 'cleanup-archives']) keep(path.join(this.runtime, name), 'Shared diagnostics, usage, protocol state or recovery archives are outside per-paper cleanup.');
+    keep(this.runtime, 'Global model/compiler settings and sign-in are kept. Codex sign-in and CLI conversation storage are kept; cleanup does not remove shared application state.');
     return { files: files.sort((a, b) => a.path.localeCompare(b.path)), directories: directories.sort((a, b) => a.path.localeCompare(b.path)), parents: [...parents].map(([path, identity]) => ({ path, identity })).sort((a, b) => a.path.localeCompare(b.path)), kept, sources: [{ path: p.path, stamp: source.stamp, hash: source.hash }] };
   }
   async inspect(paper: CleanupTarget, mode: CleanupMode, before: number) {

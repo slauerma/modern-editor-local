@@ -1,8 +1,10 @@
 import * as fs from 'node:fs/promises';
 import path from 'node:path';
 import type { SourceRecovery } from '../shared/contracts.ts';
-import { documentStatePath, regularDirectory } from './document-state.ts';
+import { documentStatePath, legacyVersions, regularDirectory } from './document-state.ts';
 import { digest, readRegularFile, readJSON } from './files.ts';
+
+const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
 // Export is deliberately independent of review validation and never replaces a file.
 export async function writeSourceCopy(file: string, text: string) {
@@ -13,7 +15,7 @@ export async function writeSourceCopy(file: string, text: string) {
 }
 
 async function readRegular(file: string, limit: number) {
-  return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(await readRegularFile(file, limit));
+  return utf8.decode(await readRegularFile(file, limit));
 }
 
 // Read-only escape hatch, including when review.json is corrupt. Never repair, select
@@ -59,15 +61,24 @@ export async function inspectSourceRecovery(file: string): Promise<SourceRecover
     }
     const backups = path.join(base, 'backups');
     if (!(await regularDirectory(backups))) continue;
-    // A content-addressed backup has no root filename. Require its owning identity.
-    const identity = await readJSON(path.join(base, kind === 'Document' ? 'document.json' : 'review.json')) as any;
+    if (kind === 'Legacy') {
+      const versions = await legacyVersions(base, name, result.notices);
+      for (const version of versions.sort((a, b) => b.modified.getTime() - a.modified.getTime())) {
+        let text: string;
+        try { text = utf8.decode(version.bytes); }
+        catch { result.notices.push(`Legacy source backup ${version.hash} could not be decoded as UTF-8.`); continue; }
+        add(`Legacy source backup · ${version.modified.toLocaleString()}`, text);
+      }
+      continue;
+    }
+    const identity = await readJSON(path.join(base, 'document.json')) as any;
     if (identity.rootFile !== name) { result.notices.push(`${kind} backups belong to another or unidentified document; they were preserved.`); continue; }
     const entries = (await fs.readdir(backups)).filter(n => /^source-[a-f0-9]{64}\.tex$/.test(n));
     const dated = await Promise.all(entries.map(async record => ({ record, date: (await fs.lstat(path.join(backups, record))).mtimeMs })));
     for (const { record, date } of dated.sort((a,b) => b.date-a.date).slice(0,1000)) try {
       const bytes = await readRegularFile(path.join(backups, record), 8000000);
       if (record !== `source-${digest(bytes)}.tex`) throw new Error('Backup checksum does not match its name.');
-      add(`${kind} source backup · ${new Date(date).toLocaleString()}`, new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes));
+      add(`${kind} source backup · ${new Date(date).toLocaleString()}`, utf8.decode(bytes));
     } catch (error) { result.notices.push(`${record}: ${String(error)}`); if (String(error).includes('preview limit')) break; }
   } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') result.notices.push(String(error)); }
   return result;

@@ -6,7 +6,7 @@ import './project-cleanup.css';
 import { CleanupFileList } from './CleanupFileList.tsx';
 
 export function CloseProjectDialog(props: {
-  name: string; dirty: boolean; save(): Promise<void>; close(): Promise<void>;
+  name: string; dirty: boolean; saveAndClose(): Promise<void>; close(): Promise<void>;
   preview(): Promise<CleanupPreview>; confirm(id: string): Promise<CleanupResult>;
   cancel(): Promise<void>; done(): Promise<void>;
 }) {
@@ -27,9 +27,8 @@ export function CloseProjectDialog(props: {
       <footer><button disabled={busy} onClick={() => void run(() => window.editor.openCleanupArchive())}>Show recovery archive</button><button disabled={busy} onClick={() => void run(props.done)}>Done</button></footer>
     </> : <>
       {!inspected && <>
-        <p>Closing normally keeps comments, chats, history and recovery so you can continue later.</p>
-        <p>To clear this paper’s editing data, review the exact files first. A dated recovery archive is created before removal.</p>
-        {props.dirty && <p>Save your draft before clearing editing data. Normal closing keeps unsaved writing in recovery.</p>}
+        <p>{props.dirty ? 'Save the file to write your changes to disk, or keep a recovery copy to restore the unsaved draft when you reopen this paper. Both choices keep your comments, chats and history.' : 'Closing keeps your comments, chats, history and recovery so you can continue later.'}</p>
+        <p>{props.dirty ? 'To clear editing data, cancel and save the file first.' : 'To clear this paper’s editing data, review the files first. ME creates a dated recovery archive before removal.'}</p>
       </>}
       {plan && <>
         <p>Paper <code className="cleanup-path">{plan.paperPath}</code></p>
@@ -41,8 +40,8 @@ export function CloseProjectDialog(props: {
       {error && <p className="error" role="alert">{error}</p>}
       <footer>
         <button disabled={busy} onClick={() => void run(props.cancel)}>Cancel</button>
-        {!inspected && <button disabled={busy} className="primary" onClick={() => void run(props.close)}>Close and keep data</button>}
-        {!inspected && props.dirty && <button disabled={busy} onClick={() => void run(props.save)}>Save draft</button>}
+        {!inspected && props.dirty && <button disabled={busy} className="primary" onClick={() => void run(props.saveAndClose)}>Save file and close</button>}
+        {!inspected && <button disabled={busy} className={props.dirty ? undefined : 'primary'} onClick={() => void run(props.close)}>{props.dirty ? 'Close with recovery copy' : 'Close and keep data'}</button>}
         <button disabled={busy || props.dirty} onClick={() => void preview()}>{inspected ? 'Refresh file list' : 'Review files to clear…'}</button>
         {plan && <button disabled={busy || !checked} onClick={() => void run(async () => { setChecked(false); try { setResult(await props.confirm(plan.id)); } catch (e) { setPlan(null); throw e; } })}>Archive, clear and close</button>}
       </footer>

@@ -4,7 +4,7 @@ import type { RecentProjects as RecentState } from '../shared/recent-projects.ts
 import { useDialogFocus } from './use-dialog-focus.ts';
 import './recent-projects.css';
 
-export function RecentProjects({ current, open, close, browse }: { current?: string; open(id: string): void; close(): void; browse(): void }) {
+export function RecentProjects({ current, open, close, browse }: { current?: string; open(id: string): void; close(): void; browse(locate?: boolean): void }) {
   const panel = useRef<HTMLDivElement>(null);
   const [state, setState] = useState<RecentState | null>(null), [error, setError] = useState(''), [query, setQuery] = useState('');
   useDialogFocus(panel, close);
@@ -16,7 +16,7 @@ export function RecentProjects({ current, open, close, browse }: { current?: str
     <input type="search" aria-label="Find recent project" value={query} onChange={e => setQuery(e.target.value)} placeholder="Find by name or folder" />
     {error && <p role="alert">{error}</p>}{!state && !error && <p role="status">Loading recent projects…</p>}
     {state && !items.length && <p>{query ? 'No matching recent projects.' : 'No recent projects recorded yet. Open a file once to add it here.'}</p>}
-    <ul>{items.map(item => <li key={item.id}><button disabled={!item.available || item.path === current} onClick={() => open(item.id)}><strong>{item.name}{item.path === current ? ' · current' : ''}</strong><span>{item.path}</span><small>{item.available ? 'Last opened' : 'Unavailable — use Open paper to locate it'} · {new Date(item.openedAt).toLocaleString()}</small></button></li>)}</ul>
-    <footer><button onClick={browse}>Open another file…</button><button onClick={close}>Done</button></footer>
+    <ul>{items.map(item => <li key={item.id}><button disabled={!item.available || item.path === current} onClick={() => open(item.id)}><strong>{item.name}{item.path === current ? ' · current' : ''}</strong><span>{item.path}</span><small>{item.available ? 'Last opened' : 'Unavailable at this location'} · {new Date(item.openedAt).toLocaleString()}</small></button>{!item.available && <button onClick={() => browse(true)}>Locate paper…</button>}</li>)}</ul>
+    <footer><button onClick={() => browse()}>Open another file…</button><button onClick={close}>Done</button></footer>
   </div></div>, document.body);
 }

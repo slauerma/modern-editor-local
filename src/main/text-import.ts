@@ -4,24 +4,26 @@ import { randomUUID } from 'node:crypto';
 import { captureBuildDirectory, assertBuildDirectory, type BuildDirectoryIdentity } from './build-input-plan.ts';
 import { digest, readRegularFile } from './files.ts';
 import { inspectTextEncoding, textImportLimit } from './text-encoding.ts';
+import { paperLocation, type PaperLocation } from './paper-location.ts';
 import type { TextEncoding, TextImportPreview } from '../shared/text-import.ts';
 
 type Pending = { preview: TextImportPreview; bytes: Buffer; dev: number; ino: number; directory: BuildDirectoryIdentity };
 export class TextImportService {
   private pending: Pending | null = null;
   private writing = false;
-  async prepare(file: string): Promise<TextImportPreview | null> {
+  async prepare(selected: string | PaperLocation): Promise<TextImportPreview | null> {
     if (this.writing) throw new Error('A text import is already being saved.');
     this.pending = null;
-    const actual = await fs.realpath(file), extension = path.extname(actual).toLowerCase();
+    const actual = typeof selected === 'string' ? await fs.realpath(selected) : selected.path, extension = path.extname(actual).toLowerCase();
     if (!['.txt', '.tex'].includes(extension)) throw new Error('Choose a .tex or .txt document.');
-    const directory = await captureBuildDirectory(path.dirname(actual)), stat = await fs.lstat(actual);
-    const bytes = await readRegularFile(actual, textImportLimit, stat);
+    const expected = typeof selected === 'string' ? undefined : selected;
+    const { directory, fileIdentity } = await paperLocation(actual, expected?.directory, expected?.fileIdentity);
+    const bytes = await readRegularFile(actual, textImportLimit, fileIdentity);
     await assertBuildDirectory(directory.path, directory);
     const conversion = inspectTextEncoding(bytes, extension === '.tex');
     if (!conversion) return null;
     const preview: TextImportPreview = { kind: 'text-import', id: randomUUID(), name: path.basename(actual), sourcePath: actual, ...conversion };
-    this.pending = { preview, bytes, dev: stat.dev, ino: stat.ino, directory };
+    this.pending = { preview, bytes, ...fileIdentity, directory };
     return preview;
   }
   private get(id: string) {

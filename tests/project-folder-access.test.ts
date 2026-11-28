@@ -22,6 +22,27 @@ async function fixture(t: any) {
   return { root, folder, file, projects, paper, attachments, directory, refs };
 }
 
+test('a later model request keeps the unsaved draft when the opened paper folder has moved', async t => {
+  const f = await fixture(t), draft = 'Unsaved text from the original paper.';
+  const picked = path.join(f.folder, 'other.txt');
+  await fs.writeFile(picked, 'Chosen alongside the original paper');
+  await f.refs.add(f.paper.id, [picked]);
+  await fs.rename(f.folder, path.join(f.root, 'moved'));
+  await fs.mkdir(f.folder);
+  await fs.writeFile(f.file, 'Different document'); await fs.writeFile(path.join(f.folder, 'other.txt'), 'Unselected material');
+  const state = await f.refs.state(f.paper.id);
+  assert.equal(state.projectFolder?.available, false);
+  assert.equal(state.roots[0].available, false);
+  const session = await f.refs.begin(f.paper.id, draft, 'reply', () => {});
+  assert.equal(session.context().projectFolderEnabled, false);
+  assert.match(session.context().notices.join(' '), /Locate paper/);
+  const files = await session.call('references_list', {}) as { files: { id: string }[] };
+  assert.deepEqual(files.files.map(file => file.id), ['current-draft']);
+  const read = await session.call('references_read', { fileId: 'current-draft' }) as { excerpts: { text: string }[] };
+  assert.equal(read.excerpts[0].text, draft);
+  await f.refs.finish(session, true);
+});
+
 test('default folder access reaches nested TeX, bibliography, styles and comment JSON without manual grants', async t => {
   const f = await fixture(t), nested = path.join(f.folder, 'one/two/three/four/five'); await fs.mkdir(nested, { recursive: true });
   for (const ext of ['tex', 'bib', 'sty', 'cls', 'json']) await fs.writeFile(path.join(nested, 'related.' + ext), 'Nested ' + ext);
@@ -92,8 +113,8 @@ test('turning folder access off revokes an in-flight read; already returned sour
 
 test('legacy preferences default on; corrupt preferences fail closed for folders and preserve current-draft access', async t => {
   const f = await fixture(t); await fs.mkdir(f.directory, { recursive: true });
-  const file = path.join(f.directory, digest(f.file) + '.json');
-  await fs.writeFile(file, JSON.stringify({ version: 1, paper: f.file, roots: [] }));
+  const owner = f.projects.contextOwner(f.paper.id), file = path.join(f.directory, digest(owner) + '.json');
+  await fs.writeFile(file, JSON.stringify({ version: 1, paper: owner, roots: [] }));
   assert.equal((await f.refs.state(f.paper.id)).projectFolder?.enabled, true);
   await fs.writeFile(file, 'broken preferences');
   const state = await f.refs.state(f.paper.id); assert.equal(state.projectFolder?.enabled, false); assert(state.notices.length);

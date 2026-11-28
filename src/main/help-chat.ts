@@ -7,6 +7,7 @@ import { adoptComment, captureContext } from '../shared/review.ts';
 import { serializeJSON } from '../shared/persistence.ts';
 import { digest, privateDirectory, readJSON, writeJSON } from './files.ts';
 import type { ProjectService } from './project-service.ts';
+import { contextPaperPath } from './recent-projects.ts';
 import type { CodexClient } from './codex-client.ts';
 import { draftOnlySession, type ReferenceService, type ReferenceSession } from './reference-service.ts';
 import type { ContextDocument } from '../shared/context-documents.ts';
@@ -27,7 +28,7 @@ export class HelpChat {
   readonly results: ReviewResults;
   reviewConversations?: ReviewConversations;
   constructor(projects: ProjectService, client: CodexClient, directory: string, help: () => Promise<ChatHelp>, references?: ReferenceService, write = writeJSON) { this.projects = projects; this.client = client; this.directory = directory; this.help = help; this.references = references; this.write = write; this.results = new ReviewResults(projects); }
-  private owner(scope: ChatScope) { return scope.projectId ? this.projects.get(scope.projectId).path : 'editor-help'; }
+  private owner(scope: ChatScope) { return scope.projectId ? this.projects.contextOwner(scope.projectId) : 'editor-help'; }
   private guidance(input: ChatInput) {
     if (!input.projectId || input.paper === 'none' && !input.includeComment && !input.includeReferences) return '';
     const paper = this.projects.get(input.projectId);
@@ -40,7 +41,7 @@ export class HelpChat {
   }
   async state(scope: ChatScope): Promise<ChatState> {
     const owner = this.owner(scope), unsaved = this.unsaved.get(owner), record = unsaved?.record ?? await this.load(owner);
-    return { turns: record.turns, editorVersion: (await this.help()).version, needsSave: !!unsaved, notices: unsaved ? ['The latest reply is available in this window but could not be saved. Retry saving the chat before closing, or copy the answer. Paper saving is separate.'] : !this.operation && record.turns.some(t => t.status === 'pending') ? ['An earlier request did not finish. Its question and any received suggestions are retained.'] : [] };
+    return { turns: record.turns, editorVersion: (await this.help()).version, needsSave: !!unsaved, notices: unsaved ? ['The latest reply is available in this window but could not be saved. Retry saving the chat before closing, or copy the answer. Paper saving is separate.'] : !this.operation && record.turns.some(t => t.status === 'pending') ? ['A saved request is still waiting for a final reply. Its question and any received suggestions are available.'] : [] };
   }
   private exclusive<T>(action: () => Promise<T>): Promise<T> {
     if (this.operation) return Promise.reject(new Error('Wait for the current chat operation.'));
@@ -48,7 +49,8 @@ export class HelpChat {
     void task.then(() => { if (this.operation === task) this.operation = null; }, () => { if (this.operation === task) this.operation = null; });
     return task;
   }
-  private label(owner: string) { return owner === 'editor-help' ? 'Editor help' : `${path.basename(path.dirname(owner))} / ${path.basename(owner)}`; }
+  private label(owner: string) { const file = contextPaperPath(owner); return owner === 'editor-help' ? 'Editor help' : `${path.basename(path.dirname(file))} / ${path.basename(file)}`; }
+  get hasUnsavedEditorHelp() { return this.unsaved.has('editor-help'); }
   pending() { return [...this.unsaved.keys()].map(owner => ({ id: digest(owner), label: this.label(owner) })); }
   private pendingOwner(id: string) {
     const owner = [...this.unsaved.keys()].find(owner => digest(owner) === id);
@@ -119,6 +121,11 @@ export class HelpChat {
     const next = { ...record, turns: [...record.turns, turn] }, file = await this.file(owner);
     await this.write(file, chatRecordSchema.parse(next), CHAT_LIMITS.recordBytes);
     let savedStamp = digest(serializeJSON(next));
+    let reviewId: string | undefined, noteError: string | undefined;
+    if (input.projectId && (input.paper !== 'none' || input.includeComment || input.includeReferences)) {
+      try { reviewId = (await this.reviewConversations?.current(input.projectId))?.id; }
+      catch (error) { noteError = String(error); }
+    }
     let session: ReferenceSession | undefined, managedSession = false, complete = false;
     try {
       stopped();
@@ -176,10 +183,11 @@ export class HelpChat {
       const answer = chatTurnSchema.parse({ ...turn, status: 'complete', reply: response.reply,
         ...(publisher ? { comments } : comments.length === 1 ? { comment: comments[0] } : comments.length ? { comments } : {}),
         ...(unverified ? { error: `${unverified} proposed quotation${unverified === 1 ? '' : 's'} could not be verified in the included source. The comments are retained, but their passages must be confirmed before edits can be accepted.` } : {}) });
-      if (input.projectId && (input.paper !== 'none' || input.includeComment || input.includeReferences) && this.reviewConversations) {
-        try { await this.reviewConversations.addPaperChat(input.projectId, { kind: 'paper-chat', instruction: input.message, sourceHash: turn.sourceHash! }, { reply: response.reply, suggestions: publisher ? comments : response.suggestions }); }
-        catch (e) { answer.error = [answer.error, 'This answer could not be shared with the active review: ' + (e instanceof Error ? e.message : String(e))].filter(Boolean).join(' ').slice(0, 4000); }
+      if (input.projectId && reviewId && this.reviewConversations) {
+        try { await this.reviewConversations.addPaperChat(input.projectId, reviewId, { kind: 'paper-chat', instruction: input.message, sourceHash: turn.sourceHash! }, { reply: response.reply, suggestions: publisher ? comments : response.suggestions }); }
+        catch (error) { noteError = String(error); }
       }
+      if (noteError) answer.error = [answer.error, 'This answer could not be shared with its review. ' + noteError].filter(Boolean).join(' ').slice(0, 4000);
       next.turns[next.turns.length - 1] = answer;
       try { await this.write(file, chatRecordSchema.parse(next), CHAT_LIMITS.recordBytes); this.unsaved.delete(owner); }
       catch { this.unsaved.set(owner, { record: next, previous: savedStamp }); }

@@ -32,18 +32,25 @@ test('Quick explanation uses Sol Low with local-only context and no edits and pr
   // An invalid attachment would fail if Quick tried to resolve it.
   f.service.client.run = async (prompt, schema, _progress, effort, fast, reader, config) => {
     assert(reader);
-    const guidance = await reader.call('references_read', { fileId: 'paper-instructions' });
+    const inventory = (await reader.call('references_list', {}) as { files: { id: string }[] }).files;
+    assert.deepEqual(inventory.map(file => file.id).sort(), ['comment-discussion', 'nearby-passage']);
+    for (const fileId of ['current-draft', 'paper-instructions', 'review-decisions']) {
+      await assert.rejects(reader.call('references_read', { fileId }), /file ID/);
+    }
+    const passage = await reader.call('references_read', { fileId: 'nearby-passage' });
     const discussion = await reader.call('references_read', { fileId: 'comment-discussion' });
-    calls.push({ prompt: JSON.parse(prompt), schema, effort, fast, reader, config, guidance, discussion });
+    calls.push({ prompt: JSON.parse(prompt), schema, effort, fast, reader, config, passage, discussion });
     return { reply: 'The singular subject needs a singular verb.', replacement: null, packages: [] };
   };
   const c = comment(); c.messages = Array.from({ length: 10 }, (_, i) => ({ role: 'user', text: `Question ${i}`, createdAt: '2026-09-26' }));
-  await f.service.reply({ projectId: f.p.id, text, comment: c, message: quickQuestion, action: 'quick', attachmentPreviewId: 'not-a-reference' }, () => {});
+  const requestId = randomUUID();
+  await f.service.reply({ projectId: f.p.id, requestId, text: text + 'x'.repeat(1000) + 'PRIVATE_DISTANT_PASSAGE', comment: c, message: quickQuestion, action: 'quick', attachmentPreviewId: 'not-a-reference' }, () => {});
   const run = calls[0]; assert.equal(run.effort, 'low'); assert.equal(run.fast, false); assert(run.reader); assert(!run.reader.tools.some((t: any) => t.name === 'review_history'));
-  assert.deepEqual(run.config, { purpose: 'discussion', model: 'gpt-6.1-sol', fastMode: false });
+  assert.deepEqual(run.config, { purpose: 'discussion', model: 'gpt-6.1-sol', requestId });
   assert.deepEqual(run.schema, quickReplyOutputSchema); assert.equal(run.schema.properties.replacement.type, 'null');
   assert.equal(run.prompt.references, undefined); assert.equal(run.prompt.conversation, undefined); assert.equal(run.prompt.paperInstructions, undefined);
-  assert.match(JSON.stringify(run.guidance), /Keep my voice/); assert.match(JSON.stringify(run.discussion), /Question 0/);
+  assert.match(JSON.stringify(run.passage), /The allocation are monotone/); assert.match(JSON.stringify(run.discussion), /Question 0/);
+  assert.doesNotMatch(JSON.stringify([run.passage, run.prompt, run.discussion]), /Keep my voice|PRIVATE_DISTANT_PASSAGE/);
   assert.match(run.prompt.task, /context is insufficient/); assert.equal(f.projects.get(f.p.id).effort, 'max'); assert.equal(f.projects.get(f.p.id).fastMode, true);
   assert.equal(await fs.readFile(f.file, 'utf8'), text); assert.equal((await f.service.results.list(f.p.id)).items.length, 1);
 });
@@ -106,6 +113,8 @@ test('Quick and normal discussion identify the exact draft scope without embeddi
   const source = 'a'.repeat(10000) + original + 'b'.repeat(10000), c = { ...comment(), from: 10000, to: 10000 + original.length };
   const request = { projectId: 'p', text: source, comment: c, message: 'Why?' };
   const quick = replyContext({ ...request, action: 'quick' }, 'Keep terminology.'), normal = replyContext(request);
-  for (const context of [quick, normal]) { assert(!('nearbySource' in context)); assert.equal(context.scope.from, 10000); assert.equal(context.scope.to, 10000 + original.length); assert(!JSON.stringify(context).includes('a'.repeat(100))); }
+  for (const context of [quick, normal]) { assert(!('nearbySource' in context)); assert.equal(context.scope.to - context.scope.from, original.length); assert(!JSON.stringify(context).includes('a'.repeat(100))); }
+  assert.equal(quick.scope.fileId, 'nearby-passage'); assert.equal(quick.scope.from, 600);
+  assert.equal(normal.scope.fileId, 'current-draft'); assert.equal(normal.scope.from, 10000);
   assert.match(quick.task, /ENTIRE original/); assert.match(quick.task, /replacement:null/);
 });

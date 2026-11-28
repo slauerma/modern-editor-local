@@ -1,3 +1,4 @@
+import { editorWindowProbe } from './editor-window-probe.mjs';
 // Isolated native UI, real persistence, and independently held synthetic replies.
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -33,14 +34,14 @@ function hold(client,key) {
   client.cancel=async()=>{probe.stops[key]++;probe[key]?.stop();};
 }
 hold(codex.client,'review');hold(chatClient,'chat');hold(codex.anchorClient,'anchors');
-CodexClient.prototype.listModels=async()=>['gpt-6.1-sol','gpt-6-astra'].map((id,i)=>({id,name:id,isDefault:i===0,efforts:['low','medium','high'],fast:true,images:true,hidden:false,upgrade:null}));
+CodexClient.prototype.listModels=async()=>['gpt-6.2-sol','gpt-6.2-astra','gpt-6.1-sol'].map((id,i)=>({id,name:id,isDefault:i===0,efforts:['low','medium','high','xhigh'],fast:true,images:true,hidden:false,upgrade:null}));
 probe.comments=()=>projects.current.review.comments;
 probe.active=()=>projects.current.review.activeId;
 probe.history=async()=>{const p=projects.current,c=await codex.conversations.current(p.id);return c?codex.conversations.history(p.id,c.id):null;};
 globalThis.__parallelProbe=probe;
 `;
 await build({ entryPoints: [path.join(repo, 'src/main/index.ts')], outfile: path.join(copy, 'dist/main.cjs'), bundle: true, platform: 'node', format: 'cjs', target: 'node22', external: ['electron'],
-  plugins: [{ name: 'parallel-probe', setup(b) { b.onLoad({ filter: /src\/main\/index\.ts$/ }, async a => ({ contents: await fs.readFile(a.path, 'utf8') + injection, loader: 'ts' })); } }] });
+  plugins: [editorWindowProbe(injection)] });
 const draft = 'The proof are short.\n\nThe result are useful.\n\nThe claim are clear.\n\nOur notation is fixed.';
 const paper = path.join(root, 'paper'); await fs.mkdir(path.join(paper, '.modern-editor'), { recursive: true });
 const file = path.join(paper, 'main.txt'); await fs.writeFile(file, draft);
@@ -81,13 +82,13 @@ try {
   for (let i = 0; i < 40; i++) await page.keyboard.press('Shift+ArrowLeft');
   assert((await page.getByRole('complementary', { name: 'Codex Side Chat' }).boundingBox()).x < 20);
   await page.getByLabel('Side Chat settings', { exact: true }).click();
-  await poll(() => page.getByLabel('Side Chat model', { exact: true }).isEnabled(), 'model catalog during review');
-  await page.getByLabel('Side Chat model', { exact: true }).selectOption('gpt-6-astra');
+  await poll(() => page.getByLabel('Side Chat answer model', { exact: true }).isEnabled(), 'model catalog during review');
+  await page.getByLabel('Side Chat answer model', { exact: true }).selectOption('gpt-6.2-astra');
   await page.getByLabel('Side Chat effort', { exact: true }).selectOption('high');
   await page.getByLabel('Side Chat settings', { exact: true }).click();
   await startChat(false);
   const ordinary = await application.evaluate(() => globalThis.__parallelProbe.chat.request);
-  assert.equal(ordinary.options.model, 'gpt-6-astra'); assert.equal(ordinary.effort, 'high');
+  assert.equal(ordinary.options.model, 'gpt-6.2-astra'); assert.equal(ordinary.effort, 'high');
   await application.evaluate(() => globalThis.__parallelProbe.chat.finish({ reply: 'Keep your notation.', suggestions: [] }));
   await poll(() => button('Suggest edits').isEnabled(), 'chat completes independently');
   assert(await running('review'));
@@ -132,7 +133,7 @@ try {
   await dismiss(); await button('Repair anchors').click(); await poll(() => running('anchors'), 'repair restarted');
   await shot('03-close-with-three-requests');
   // Closing cancels all owned work, saves arrivals and returns home.
-  await button('Close Codex Side Chat').click(); await button('Actions ▾').click(); await button('Close project').click(); await button('Close and keep data').click();
+  await button('Close Codex Side Chat').click(); await button('Actions ▾').click(); await button('Close project').click(); await button(/^Close (and keep data|with recovery copy)$/).click();
   await button('Open a LaTeX or text file').waitFor();
   assert.deepEqual(await application.evaluate(() => ['review','chat','anchors'].map(k => !!globalThis.__parallelProbe[k])), [false, false, false]);
   await button('Open a LaTeX or text file').click(); await page.locator('.source-pane .cm-content').waitFor();

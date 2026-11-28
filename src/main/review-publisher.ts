@@ -25,12 +25,14 @@ export class ReviewPublisher {
   private active: () => boolean;
   private category?: string;
   private ranges?: ReviewRange[];
+  private sectionRunId?: string;
   get publishedCount() { return this.comments.length; }
   constructor(text: string, from: number, to: number,
-    persist: (comments: Comment[], final: boolean) => Promise<void>, active: () => boolean, category?: string, ranges?: ReviewRange[]) {
+    persist: (comments: Comment[], final: boolean) => Promise<void>, active: () => boolean, category?: string, ranges?: ReviewRange[], sectionRunId?: string) {
     this.text = text; this.from = from; this.to = to; this.persist = persist; this.active = active;
     this.category = category;
     this.ranges = ranges;
+    this.sectionRunId = sectionRunId;
   }
 
   private enqueue(response: unknown, final: boolean) {
@@ -44,7 +46,9 @@ export class ReviewPublisher {
         const placed = local.validity === 'current' ? captureContext(this.text, { ...local, from: local.from + this.from, to: local.to + this.from }) : local;
         if (this.ranges && placed.replacement !== null && (placed.validity !== 'current' || !this.ranges.some(r => placed.from >= r.from && placed.to <= r.to)))
           throw new Error('This replacement is outside the confirmed changed passages. Quote a current passage within review-changes, or raise the wider concern as a question with replacement:null. No comments from this batch were delivered.');
-        return { ...placed, reviewedSourceHash: hash, reviewedAt: now };
+        // A resumed section can publish the same edit again after an interrupted turn.
+        const id = this.sectionRunId ? digest(JSON.stringify([this.sectionRunId, this.from, this.to, identity(placed)])) : placed.id;
+        return { ...placed, id, reviewedSourceHash: hash, reviewedAt: now };
       }));
       const seen = new Set(this.seen);
       const added = candidates.filter(c => { const key = identity(c); if (seen.has(key)) return false; seen.add(key); return true; });
@@ -72,7 +76,13 @@ export class ReviewPublisher {
       cancel: async () => { this.acceptingTools = false; await this.queue; await base?.cancel(); }
     };
   }
-  async finish(response: unknown) {
+  async finish(response: unknown, reassessment = false) {
+    if (reassessment) {
+      const { comments } = z.object({ comments: z.array(z.object({ original: z.string().min(1) })).max(1) }).parse(response);
+      if (comments.length && !this.text.slice(this.from, this.to).includes(comments[0].original)) {
+        throw new Error('The new suggestion did not quote the selected passage. The earlier comment is still open.');
+      }
+    }
     await this.enqueue(response, true);
     return this.comments;
   }

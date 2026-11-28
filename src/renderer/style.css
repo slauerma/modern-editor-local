@@ -33,6 +33,7 @@ textarea:disabled { color:#708074; background:#f5f6f3; }
 .actions-menu { position:relative; }
 .actions-menu>button { font-size:12px; }
 .actions-popover { position:absolute; z-index:40; top:40px; right:0; width:min(760px,calc(100vw - 40px)); display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:14px; padding:18px; background:white; border:1px solid #d7e1d4; border-radius:10px; box-shadow:0 8px 32px #20302030; }
+.toolbar-actions .actions-popover { max-height:calc(100vh - 68px); overflow-y:auto; overscroll-behavior:contain; }
 .actions-popover>div { display:flex; flex-direction:column; gap:4px; min-width:0; }
 .actions-popover strong { padding:4px 7px 9px; font-size:11px; color:var(--muted); }
 .actions-popover button { text-align:left; border:0; white-space:normal; font-size:12px; }
@@ -147,7 +148,7 @@ textarea:disabled { color:#708074; background:#f5f6f3; }
 .candidate-actions { background:#fff8ef; border-top:1px solid #e3d7c9; }.candidate-actions span { flex:1; }
 .build-diagnostics { background:#fff8f0; border-top:1px solid #e3d7c9; font-size:12px; flex-shrink:0; }.build-diagnostics>summary { padding:7px 18px; cursor:pointer; }.build-diagnostics>div { max-height:160px; overflow:auto; padding:2px 18px 10px; }.build-diagnostics button { display:block; text-align:left; border:0; background:none; font-family:ui-monospace,monospace; font-size:11px; white-space:normal; padding:4px 0; color:#8f582c; }.build-diagnostics pre { white-space:pre-wrap; font:10px/1.6 ui-monospace,monospace; }
 footer { display:flex; gap:14px; align-items:center; padding:6px 16px; min-height:32px; border-top:1px solid var(--line); font-size:11px; color:#71806c; background:#f8faf5; flex-shrink:0; }footer>span:first-child { color:#465d40; max-width:45%; }footer>span { overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }footer .footer-pdf { margin-left:auto; }footer button { font-size:11px; padding:3px 8px; }
-.welcome { margin:auto; max-width:650px; padding:40px; }.welcome h1 { font-size:35px; line-height:1.2; letter-spacing:-1.2px; font-weight:550; margin:20px 0; }.welcome>p { font-size:16px; line-height:1.7; color:#6d7b6b; }.welcome-actions { display:flex; flex-wrap:wrap; gap:10px; margin:28px 0; }.welcome p.muted { font-size:12px; }
+.welcome { margin:auto; max-width:650px; padding:40px; }.welcome h1 { font-size:35px; line-height:1.2; letter-spacing:-1.2px; font-weight:550; margin:20px 0; }.welcome>p { font-size:16px; line-height:1.7; color:var(--muted); }.welcome-actions { display:flex; flex-wrap:wrap; gap:10px; margin:28px 0; }.welcome p.muted { font-size:12px; }
 /* Root comparison is read-only and keeps its own position without touching Undo. */
 .compare-pane { display:flex; flex-direction:column; flex:1; min-height:0; background:#fff; overflow:hidden; }
 .compare-heading,.compare-setup,.compare-controls { display:flex; align-items:center; gap:10px; padding:9px 16px; flex-wrap:wrap; border-bottom:1px solid var(--line); flex-shrink:0; }

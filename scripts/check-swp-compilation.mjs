@@ -1,3 +1,4 @@
+import { editorWindowProbe } from './editor-window-probe.mjs';
 // Isolated native Electron + real TeX; no real paper and no live model request.
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -25,7 +26,7 @@ const injection = [
  "globalThis.__swpProbe=probe;"
 ].join('\n');
 await build({entryPoints:[path.join(repo,'src/main/index.ts')],outfile:path.join(copy,'dist/main.cjs'),bundle:true,platform:'node',format:'cjs',target:'node22',external:['electron'],
- plugins:[{name:'swp-probe',setup(b){b.onLoad({filter:/src\/main\/index\.ts$/},async a=>({contents:await fs.readFile(a.path,'utf8')+injection,loader:'ts'}));}}]});
+ plugins: [editorWindowProbe(injection)]});
 const helper=await build({stdin:{contents:"import {EditorView} from '@codemirror/view';window.readSource=()=>EditorView.findFromDOM(document.querySelector('.source-pane .cm-content')).state.doc.toString();",resolveDir:repo},bundle:true,write:false,format:'iife',platform:'browser'});
 const fixture=await build({entryPoints:[path.join(repo,'tests/fixtures/sample-bitmap.ts')],bundle:true,write:false,format:'cjs',platform:'node'});
 const loaded={exports:{}};new Function('module','exports','Buffer',fixture.outputFiles[0].text)(loaded,loaded.exports,Buffer);

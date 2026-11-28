@@ -6,15 +6,16 @@ import { promisify } from 'node:util';
 import type { Build, BuildValidation, Engine, PdfRequest, PdfLocation, SourceRequest, SourceLocation } from '../shared/contracts.ts';
 import { compiledPosition, syncTexLocation, syncTexSource, currentSourceLine } from './pdf-navigation.ts';
 import type { ProjectService } from './project-service.ts';
-import { digest, readRegularFile, readJSON, privateDirectory, writeJSON } from './files.ts';
+import { digest, readRegularFile, privateDirectory } from './files.ts';
+import { createBuildRecord, readBuildRecord, assertBuildRecord, readBuildFile, type BuildRecordWriter } from './build-records.ts';
 import { classifyBuildLog } from './diagnostics.ts';
 import { compilerEnvironment, toolchainPaths, recordedInputs, within, type RecordedInput } from './compile-inputs.ts';
 import { rememberPdf, restorePdf } from './pdf-workspace-cache.ts';
-import { planBuildInputs, readBuildInput, type BuildInputLimits, type BuildInputPlan } from './build-input-plan.ts';
+import { planBuildInputs, readBuildInput, assertBuildDirectory, type BuildDirectoryIdentity, type BuildInputLimits, type BuildInputPlan } from './build-input-plan.ts';
 import { prepareBitmapGraphics } from './bitmap-graphics.ts';
 
 type Input = { relative: string; hash: string };
-type Record = { build: Build; projectId: string; text: string; inputs: Input[]; preparedInputs?: Input[]; preparedSourceHash?: string; directory: string; pdf: string; pdfHash?: string; external: RecordedInput[]; tciSupport?: { path: string; hash: string }; restored?: boolean; selectedPaths?: string[]; limits?: BuildInputLimits };
+type Record = { build: Build; projectId: string; text: string; inputs: Input[]; preparedInputs?: Input[]; preparedSourceHash?: string; directory: string; output: BuildDirectoryIdentity; pdf: string; pdfHash?: string; external: RecordedInput[]; tciSupport?: { path: string; hash: string }; restored?: boolean; selectedPaths?: string[]; limits?: BuildInputLimits };
 const execute = promisify(execFile);
 export class CompileService {
   private running: { child: ChildProcess; cancelled: boolean } | null = null;
@@ -80,6 +81,7 @@ export class CompileService {
     this.busy = true;
     this.cancelled = false;
     this.preparation = new AbortController();
+    let storage: BuildRecordWriter | undefined;
     try {
       const project = this.projects.get(projectId);
       await this.projects.assertUnchanged(projectId);
@@ -92,9 +94,7 @@ export class CompileService {
           log: [plan.reason, ...plan.issues].join('\n'), elapsedMs: Date.now() - preparationStarted, inputPreparation: plan };
       }
       const id = randomUUID(), directory = path.join(this.cache, id);
-      await fs.mkdir(this.cache, { recursive: true, mode: 0o700 });
-      await privateDirectory(this.cache, id);
-      await writeJSON(path.join(directory, '.editor-build.json'), { schemaVersion: 1, id, owner: project.path }, 20000);
+      storage = await createBuildRecord(this.cache, id, project.path, text);
       const inputs: Input[] = [];
       const rootDir = path.dirname(project.path);
       let copiedBytes = 0;
@@ -140,6 +140,7 @@ export class CompileService {
       const toolchain = await toolchainPaths(this.latexmk, env, this.preparation.signal).catch(() => ({ directories: [], files: [] }));
       if (this.cancelled) throw new Error('Compilation cancelled.');
       await this.projects.assertDirectory(projectId);
+      await assertBuildRecord(storage);
       const child = spawn(this.latexmk, args, { cwd: directory, shell: false, detached: process.platform !== 'win32', env, stdio: ['ignore', 'pipe', 'pipe'] });
       const running = { child, cancelled: false, timedOut: false }; this.running = running;
       // Decode streams incrementally: a Unicode character can span two output chunks.
@@ -150,22 +151,22 @@ export class CompileService {
       let code: number | null;
       try { code = await new Promise<number | null>((resolve, reject) => { child.once('error', reject); child.once('close', resolve); }); }
       finally { clearTimeout(watchdog); this.running = null; this.terminateDescendants(child); }
-      await fs.writeFile(path.join(directory, 'editor-build.log'), output, { mode: 0o600 });
+      await storage.writeLog(output);
       const stem = project.name.replace(/\.(?:tex|txt)$/i, ''), pdf = path.join(directory, stem + '.pdf');
       let pdfHash: string | undefined;
-      try { const data = await readRegularFile(pdf, 100000000); if (data.subarray(0, 5).toString() === '%PDF-') pdfHash = digest(data); } catch {}
+      try { const data = await readBuildFile(storage.output, stem + '.pdf', 100000000); if (data.subarray(0, 5).toString() === '%PDF-') pdfHash = digest(data); } catch {}
       let log = output, logReadable = true;
-      try { log = (await readRegularFile(path.join(directory, stem + '.log'), 8000000)).toString('utf8'); }
+      try { log = (await readBuildFile(storage.output, stem + '.log', 8000000)).toString('utf8'); }
       catch { logReadable = false; }
       const { diagnostics, blockingWarnings } = classifyBuildLog(log);
       if (!logReadable) diagnostics.unshift({ severity: 'warning', message: 'The complete compiler log could not be checked within the 8 MB regular-file limit.' });
       let dependenciesVerified = false, external: RecordedInput[] = [];
       try {
-        const recorded = await recordedInputs(directory, stem, toolchain, texCache);
+        const recorded = await recordedInputs(directory, stem, toolchain, texCache, storage.output);
         external = recorded.external;
         if (recorded.unsupported.length) throw new Error('Unsupported external input: ' + recorded.unsupported.slice(0, 8).join(', ') + '. Copy manuscript resources into the paper folder and use relative paths.');
         for (const input of [...snapshotInputs.values()].filter(i => !i.relative.endsWith('.bbl'))) {
-          if (digest(await readRegularFile(path.join(directory, input.relative), 200 * 1024 * 1024)) !== input.hash) throw new Error(`Compilation changed the copied input ${input.relative}.`);
+          if (digest(await readBuildFile(storage.output, input.relative, 200 * 1024 * 1024)) !== input.hash) throw new Error(`Compilation changed the copied input ${input.relative}.`);
         }
         dependenciesVerified = plan.unresolvedIssues.length === 0;
         if (plan.unresolvedIssues.length) diagnostics.unshift({ severity: 'warning', message: 'This explicitly selected preview has unresolved dependency commands. Its inputs cannot support checked acceptance. ' + plan.unresolvedIssues.slice(0, 3).join(' ') });
@@ -175,13 +176,17 @@ export class CompileService {
       if (!success && !diagnostics.some(d => d.severity === 'error')) diagnostics.push({ severity: 'error', message: 'LaTeX did not produce a successful PDF. See the build log.' });
       const build: Build = { purpose, id, engine, success, clean: success && !blockingWarnings && dependenciesVerified && logReadable, dependenciesVerified, sourceHash: digest(text), diagnostics: diagnostics.slice(0, 50), log: output.slice(-30000), elapsedMs: Date.now() - started,
         inputSelection: { mode: plan.mode, fileCount: plan.files.length, totalBytes: plan.totalBytes, ...(plan.unresolvedIssues.length ? { unresolvedIssues: plan.unresolvedIssues } : {}) } };
-      this.records.set(id, { build, projectId, text, inputs, preparedInputs, preparedSourceHash: snapshotInputs.get(project.name)!.hash, directory, pdf, pdfHash, tciSupport, external, selectedPaths: selectedPaths ? plan.files.map(file => file.relative) : undefined, limits });
+      await assertBuildRecord(storage);
+      this.records.set(id, { build, projectId, text, inputs, preparedInputs, preparedSourceHash: snapshotInputs.get(project.name)!.hash, directory, output: storage.output, pdf, pdfHash, tciSupport, external, selectedPaths: selectedPaths ? plan.files.map(file => file.relative) : undefined, limits });
       // This optional snapshot is only for reopening the reader. Failure does
       // not turn a valid compilation into a failed source edit.
-      if (success && purpose === 'paper') try { await rememberPdf(directory, project.path, build, pdfHash, text); }
+      if (success && purpose === 'paper') try { await rememberPdf(storage, build, pdfHash); }
       catch { build.diagnostics.push({ severity: 'warning', message: 'This PDF could not be retained for workspace restoration. It remains available in this session.' }); }
       return build;
-    } finally { this.preparation = null; this.busy = false; this.stopped.splice(0).forEach(resolve => resolve()); }
+    } finally {
+      try { await storage?.close(); }
+      finally { this.preparation = null; this.busy = false; this.stopped.splice(0).forEach(resolve => resolve()); }
+    }
   }
   private terminate(child: ChildProcess) {
     if (!child.pid) return;
@@ -222,7 +227,7 @@ export class CompileService {
       const expectedIdentity = await this.projects.assertDirectory(projectId); stopped();
       if (record.tciSupport && digest(await readRegularFile(record.tciSupport.path, 8000000)) !== record.tciSupport.hash) return { status: 'changed' };
       for (const input of record.external) { stopped(); if (digest(await readRegularFile(input.path, 64000000)) !== input.hash) return { status: 'changed' }; }
-      for (const input of record.preparedInputs ?? []) { stopped(); if (digest(await readRegularFile(path.join(record.directory, input.relative), 200_000_000)) !== input.hash) return { status: 'changed' }; }
+      for (const input of record.preparedInputs ?? []) { stopped(); if (digest(await readBuildFile(record.output, input.relative, 200_000_000)) !== input.hash) return { status: 'changed' }; }
       const plan = await this.prepareInputs(projectId, text, record.selectedPaths, record.limits, signal); stopped();
       if (plan.status !== 'ready' || plan.unresolvedIssues.length) return { status: 'changed' };
       if (JSON.stringify(plan.files.map(file => file.relative)) !== JSON.stringify(record.inputs.map(input => input.relative))) return { status: 'changed' };
@@ -237,8 +242,8 @@ export class CompileService {
   }
   async pdf(buildId: string) {
     const record = this.records.get(buildId);
-    if (!record?.build.success || !record.pdfHash) throw new Error('That successful PDF is no longer available. Compile again.');
-    const bytes = await readRegularFile(record.pdf, 100000000);
+    if (!record?.build.success || record.projectId !== this.projects.current?.id || !record.pdfHash) throw new Error('That successful PDF is no longer available. Compile again.');
+    const bytes = await readBuildFile(record.output, path.basename(record.pdf), 100000000);
     if (digest(bytes) !== record.pdfHash) throw new Error('The cached PDF changed. Compile again or refresh the comparison.');
     return new Uint8Array(bytes);
   }
@@ -282,8 +287,8 @@ export class CompileService {
     try {
       await this.pdf(input.buildId);
       const source = path.join(record.directory, project.name), stem = project.name.replace(/\.(?:tex|txt)$/i, '');
-      if (digest(await readRegularFile(source, 8000000)) !== (record.preparedSourceHash ?? record.build.sourceHash)) throw new Error('The compiled source snapshot changed.');
-      await readRegularFile(path.join(record.directory, stem + '.synctex.gz'), 32000000);
+      if (digest(await readBuildFile(record.output, project.name, 8000000)) !== (record.preparedSourceHash ?? record.build.sourceHash)) throw new Error('The compiled source snapshot changed.');
+      await readBuildFile(record.output, stem + '.synctex.gz', 32000000);
       const hit = await syncTexSource(path.join(path.dirname(this.latexmk), 'synctex'), record.pdf, input, record.directory, signal);
       if (!hit) return { kind: 'unavailable', reason: 'LaTeX provided no source position here. Try nearby typeset text.' };
       // Only the open root document is editable. Do not open a path from SyncTeX
@@ -305,8 +310,8 @@ export class CompileService {
     try {
       await this.pdf(input.buildId);
       const source = path.join(record.directory, project.name), stem = project.name.replace(/\.(?:tex|txt)$/i, '');
-      if (digest(await readRegularFile(source, 8000000)) !== (record.preparedSourceHash ?? record.build.sourceHash)) throw new Error('The compiled source snapshot changed.');
-      await readRegularFile(path.join(record.directory, stem + '.synctex.gz'), 32000000);
+      if (digest(await readBuildFile(record.output, project.name, 8000000)) !== (record.preparedSourceHash ?? record.build.sourceHash)) throw new Error('The compiled source snapshot changed.');
+      await readBuildFile(record.output, stem + '.synctex.gz', 32000000);
       const location = await syncTexLocation(path.join(path.dirname(this.latexmk), 'synctex'), source, record.pdf, position, record.directory, signal);
       return location ? { kind: 'mapped', buildId: record.build.id, ...location } : { kind: 'unavailable', reason: 'LaTeX provided no visible PDF position for this line. Try nearby typeset text.' };
     } catch (error) {
@@ -314,6 +319,8 @@ export class CompileService {
     }
   }
   async clearOldBuilds(keepIds: string[] = []) {
+    const paper = this.projects.current?.path;
+    if (!paper) throw new Error('Open a paper before clearing its older builds.');
     if (this.busy) throw new Error('Finish or stop compilation before clearing build files.');
     this.busy = true;
     try {
@@ -323,12 +330,18 @@ export class CompileService {
       let removed = 0;
       for (const entry of await fs.readdir(this.cache, { withFileTypes: true }).catch(() => [])) {
         if (!entry.isDirectory() || !/^[a-f0-9-]{36}$/.test(entry.name) || keep.has(entry.name)) continue;
-        const dir = path.join(this.cache, entry.name);
+        let storage;
         try {
-          const marker = await readJSON(path.join(dir, '.editor-build.json'), 20000) as any;
-          if (marker.schemaVersion !== 1 || marker.id !== entry.name) continue;
-          await fs.rm(dir, { recursive: true }); this.records.delete(entry.name); removed++;
-        } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+          storage = await readBuildRecord(this.cache, entry.name);
+          if (storage.marker.owner !== paper) continue;
+        } catch { continue; } // Legacy, linked or unverified builds are preserved.
+        await assertBuildRecord(storage);
+        await fs.rm(storage.output.path, { recursive: true });
+        // Do not revisit the now-removed job to verify the host directory.
+        await assertBuildDirectory(storage.root.path, storage.root);
+        await assertBuildDirectory(storage.records.path, storage.records);
+        await fs.rm(storage.records.path, { recursive: true });
+        this.records.delete(entry.name); removed++;
       }
       return { removed, retained: this.records.size };
     } finally { this.busy = false; this.stopped.splice(0).forEach(resolve => resolve()); }

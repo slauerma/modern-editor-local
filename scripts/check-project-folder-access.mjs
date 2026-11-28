@@ -1,3 +1,4 @@
+import { editorWindowProbe } from './editor-window-probe.mjs';
 // Real reader, IPC, recovery and UI; controlled model responses and synthetic files.
 // No live Codex call and no access to the normal editor profile.
 import fs from 'node:fs/promises';
@@ -22,7 +23,7 @@ const injection = [
 "dialog.showOpenDialog=async()=>({canceled:false,filePaths:[probe.file]});",
 "const originalOpen=projects.open.bind(projects);",
 "projects.open=async(...args)=>{const p=await originalOpen(...args);probe.paperId=p.id;return p;};",
-"CodexClient.prototype.listModels=async()=>[{id:'gpt-6.1-sol',name:'GPT-6.1 Sol',isDefault:true,efforts:['low','medium','high','xhigh','max','ultra'],fast:true,images:true}];",
+"CodexClient.prototype.listModels=async()=>[{id:'gpt-6.2-sol',name:'GPT-6.2 Sol',isDefault:true,efforts:['low','medium','high','xhigh','max','ultra'],fast:true,images:true}];",
 "codex.client.run=async(prompt,schema,progress,effort,fast,reader,options)=>{",
 "  const request={purpose:options?.purpose??'review',context:JSON.parse(prompt),reader:!!reader,files:[],read:[]};",
 "  if(reader){",
@@ -46,7 +47,7 @@ const injection = [
 "globalThis.__folderProbe=probe;"
 ].join('\n');
 await build({ entryPoints: [path.join(repo, 'src/main/index.ts')], outfile: path.join(copy, 'dist/main.cjs'), bundle: true, platform: 'node', format: 'cjs', target: 'node22', external: ['electron'],
-  plugins: [{ name: 'folder-probe', setup(b) { b.onLoad({ filter: /src\/main\/index\.ts$/ }, async a => ({ contents: await fs.readFile(a.path, 'utf8') + '\n' + injection, loader: 'ts' })); } }] });
+  plugins: [editorWindowProbe('\n' + injection)] });
 const reader = await build({ stdin: { contents: [
 "import {EditorView} from '@codemirror/view';",
 "const view=()=>EditorView.findFromDOM(document.querySelector('.source-pane .cm-content'));",
@@ -162,7 +163,7 @@ try {
 
   await button('Review with Codex').click();await setCheckbox(review().getByLabel(folderLabel,{exact:true}),false);
   await poll(()=>review().getByRole('button',{name:'Start review',exact:true}).isEnabled(),'final opt-out saved');await button('Close review request').click();
-  await button('Actions ▾').click();await button('Close project').click(); await button('Close and keep data').click();await button('Open a LaTeX or text file').waitFor();await open();
+  await button('Actions ▾').click();await button('Close project').click(); await button(/^Close (and keep data|with recovery copy)$/).click();await button('Open a LaTeX or text file').waitFor();await open();
   await button('Review with Codex').click();await poll(()=>review().getByLabel(folderLabel,{exact:true}).isEnabled(),'reopened folder state');
   assert(!await review().getByLabel(folderLabel,{exact:true}).isChecked());
   assert.equal(await page.evaluate(()=>window.readSource()),unsaved);assert.equal((await application.evaluate(async()=>(await globalThis.__folderProbe.saved()).review.comments)).length,4);

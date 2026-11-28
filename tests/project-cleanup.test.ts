@@ -1,3 +1,4 @@
+import { createBuildRecord } from '../src/main/build-records.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
@@ -7,6 +8,7 @@ import { ProjectService } from '../src/main/project-service.ts';
 import { ProjectCleanup } from '../src/main/project-cleanup.ts';
 import { documentStatePath } from '../src/main/document-state.ts';
 import { digest, writeJSON } from '../src/main/files.ts';
+import { commentSchema } from '../src/shared/contracts.ts';
 
 async function fixture(t: any, extension = 'txt') {
   const root = path.resolve('.test-runs', 'project-cleanup-' + randomUUID()), paper = path.join(root, 'paper'), runtime = path.join(root, 'runtime');
@@ -14,42 +16,52 @@ async function fixture(t: any, extension = 'txt') {
   const file = path.join(paper, 'main.' + extension), text = 'A short synthetic draft.';
   await fs.writeFile(file, text);
   const service = new ProjectService(runtime), project = await service.open(file), home = await service.stateDirectory(project.id);
-  await service.persist({ projectId: project.id, text, review: project.review });
+  const note = commentSchema.parse({ id: 'note', title: 'Review note', explanation: 'Check this passage.', original: '', replacement: null });
+  await service.persist({ projectId: project.id, text, review: { ...project.review, comments: [note] } });
   const put = async (name: string, data: unknown) => { await fs.mkdir(path.dirname(name), { recursive: true }); await writeJSON(name, data); };
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   return { root, paper, runtime, file, text, service, project, home, put, cleanup: new ProjectCleanup(service, runtime) };
 }
 
 test('preview is read-only and complete; archive verified paper data while preserving source, exports, other papers and unknown files', async t => {
-  const f = await fixture(t), key = digest(f.file), id = f.project.id;
+  const f = await fixture(t), id = f.project.id, owner = f.service.contextOwner(id), key = digest(owner);
   const other = path.join(f.paper, 'other.tex'); await fs.writeFile(other, 'Other source');
   await f.put(path.join(documentStatePath(other), 'document.json'), { schemaVersion: 1, rootFile: 'other.tex' });
   await f.put(path.join(documentStatePath(other), 'review.json'), { important: true });
   await fs.writeFile(path.join(f.paper, 'export.pdf'), 'Exported PDF');
   await fs.writeFile(path.join(f.home, 'my-export.pdf'), 'User export in state directory');
-  const chat = path.join(f.runtime, 'help-chats', key + '.json'); await f.put(chat, { owner: f.file, turns: ['chat text'] });
+  const unknowns = ['backups/manual.tex', 'feedback/notes.txt', 'recovery/notes.json', 'reviews/reader.json', 'comparison-versions/early.tex', 'comparison-checkpoints/memo.txt'];
+  for (const relative of unknowns) await f.put(path.join(f.home, relative), { note: 'Created separately' });
+  const batch = path.join(f.home, 'reviews', `codex-batch-${randomUUID()}.json`); await f.put(batch, { rootFile: 'main.tex' });
+  const chat = path.join(f.runtime, 'help-chats', key + '.json'); await f.put(chat, { owner, turns: ['chat text'] });
   const conversation = randomUUID(), conv = path.join(f.runtime, 'review-conversations', key);
   await f.put(path.join(conv, 'active.json'), { id: conversation });
-  await f.put(path.join(conv, conversation, 'conversation.json'), { owner: f.file, id: conversation });
+  await f.put(path.join(conv, conversation, 'conversation.json'), { owner, id: conversation });
   await f.put(path.join(conv, conversation, `turn-${randomUUID()}.json`), { prompt: 'Review this' });
   const paste = randomUUID(), pasted = path.join(f.runtime, 'reference-folders', `${key}-${paste}.txt`);
-  await f.put(path.join(f.runtime, 'reference-folders', key + '.json'), { paper: f.file, roots: [{ id: paste, kind: 'paste', path: pasted }] });
+  await f.put(path.join(f.runtime, 'reference-folders', key + '.json'), { paper: owner, roots: [{ id: paste, kind: 'paste', path: pasted }] });
   await fs.writeFile(pasted, 'Pasted context');
   await f.put(path.join(f.runtime, 'reference-folders', key + '-sources.json'), []);
   const build = randomUUID(), buildDir = path.join(f.runtime, 'builds', build);
-  await f.put(path.join(buildDir, '.editor-build.json'), { schemaVersion: 1, id: build, owner: f.file });
+  const record = await createBuildRecord(path.join(f.runtime, 'builds'), build, f.file, f.text); await record.close();
   await fs.writeFile(path.join(buildDir, 'main.pdf'), 'Temporary PDF');
   const old = randomUUID(), unowned = path.join(f.runtime, 'builds', old);
   await f.put(path.join(unowned, '.editor-build.json'), { schemaVersion: 1, id: old });
   const settings = path.join(f.runtime, 'settings.json'); await f.put(settings, { model: 'keep' });
+  const cliHistory = path.join(f.runtime, 'codex-home', 'synthetic-history.json'); await f.put(cliHistory, { keep: true });
   const plan = await f.cleanup.preview(id);
   assert(plan.files.length >= 10);
   for (const item of plan.files) { const stat = await fs.stat(item.path); assert.equal(item.bytes, stat.size); assert.equal(item.modifiedAt, new Date(stat.mtimeMs).toISOString()); assert(path.isAbsolute(item.path)); }
   assert(plan.kept.some(item => item.path === unowned)); assert(plan.kept.some(item => item.path.endsWith('my-export.pdf')));
+  for (const relative of unknowns) assert(plan.kept.some(item => item.path === path.join(f.home, relative)));
+  assert(plan.files.some(item => item.path === batch));
   assert(!plan.files.some(item => item.path === f.file || item.path === settings || item.path.includes('my-export.pdf')));
+  assert(!plan.files.some(item => item.path === cliHistory));
+  assert(plan.kept.some(item => item.path === path.dirname(cliHistory)));
   await assert.rejects(fs.stat(plan.archivePath), { code: 'ENOENT' });
   const before = await Promise.all(plan.files.map(async item => [item.path, await fs.readFile(item.path)] as const));
   const result = await f.cleanup.confirm(id, plan.id); assert(!result.warning); assert.equal(result.removed + result.reset, plan.files.length);
+  for (const relative of unknowns) assert((await fs.stat(path.join(f.home, relative))).isFile());
   const manifest = JSON.parse(await fs.readFile(path.join(result.archivePath, 'manifest.json'), 'utf8'));
   for (const [file, bytes] of before) {
     const entry = manifest.files.find((item: any) => item.path === file);
@@ -61,6 +73,7 @@ test('preview is read-only and complete; archive verified paper data while prese
   assert.equal(await fs.readFile(path.join(f.paper, 'export.pdf'), 'utf8'), 'Exported PDF');
   assert.equal(await fs.readFile(path.join(f.home, 'my-export.pdf'), 'utf8'), 'User export in state directory');
   assert.equal(JSON.parse(await fs.readFile(settings, 'utf8')).model, 'keep');
+  assert.equal(JSON.parse(await fs.readFile(cliHistory, 'utf8')).keep, true);
   assert.equal(JSON.parse(await fs.readFile(path.join(documentStatePath(other), 'review.json'), 'utf8')).important, true);
   assert((await fs.stat(unowned)).isDirectory());
   await assert.rejects(f.cleanup.confirm(id, plan.id), /expired/);
@@ -85,7 +98,7 @@ test('unsaved recovery and mismatched document or chat owners stop cleanup', asy
   await f.put(path.join(f.home, 'document.json'), { schemaVersion: 1, rootFile: 'another.txt' });
   await assert.rejects(f.cleanup.preview(id), /Cannot verify/);
   await f.put(path.join(f.home, 'document.json'), { schemaVersion: 1, rootFile: f.project.name });
-  await f.put(path.join(f.runtime, 'help-chats', digest(f.file) + '.json'), { owner: '/another/paper.txt' });
+  await f.put(path.join(f.runtime, 'help-chats', digest(f.service.contextOwner(id)) + '.json'), { owner: '/another/paper.txt' });
   await assert.rejects(f.cleanup.preview(id), /Side Chat ownership/);
 });
 

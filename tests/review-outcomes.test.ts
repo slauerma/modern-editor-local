@@ -11,6 +11,8 @@ import { UsageStore } from '../src/main/usage-store.ts';
 import { digest } from '../src/main/files.ts';
 import { commentSchema } from '../src/shared/contracts.ts';
 import { summarizeReviewResults } from '../src/shared/review-outcome.ts';
+import { ResultInbox } from '../src/renderer/result-inbox.ts';
+import type { BufferInput, WaitingResult } from '../src/shared/contracts.ts';
 
 const source = 'The proof are short. The result are useful.';
 const proposal = { title: 'Agreement', explanation: 'Use singular agreement.', original: 'proof are', replacement: 'proof is', before: '', after: '', packages: [] };
@@ -105,4 +107,61 @@ test('Stop records a stopped exchange and retains only batches already saved for
   const conversation = (await f.service.conversations.current(f.paper.id))!;
   assert.equal((await f.service.conversations.history(f.paper.id, conversation.id)).items[0].status, 'stopped');
   assert.equal((await f.service.results.forRequests(f.paper.id, [requestId])).items.length, 1);
+});
+
+test('a streamed batch survives a failed inbox write, reopen and two local adoption attempts under its original request', async t => {
+  const f = await fixture(t), requestId = randomUUID();
+  let modelCalls = 0;
+  f.service.client.run = async (_prompt, _schema, _progress, _effort, _fast, reader) => {
+    modelCalls++;
+    await reader!.call('publish_comments', { comments: [proposal] });
+    return { comments: [proposal] };
+  };
+  f.service.results.retain = async () => { throw new Error('Injected inbox write failure after archive'); };
+  const returned = await f.service.review({ projectId: f.paper.id, text: source, from: 0, to: source.length, instructions: 'Agreement.', requestId, autoAddComments: false }, () => {});
+  const projects = new ProjectService(path.join(f.root, 'runtime')), reopened = await projects.open(f.file);
+  const results = new ReviewResults(projects), waiting = await results.list(reopened.id);
+  assert.equal(waiting.items.length, 1);
+  const batch = waiting.items[0]; assert(batch.kind === 'review');
+  assert.equal(batch.recoveredFromArchive, true); assert.equal(batch.originRequestId, requestId); assert.notEqual(batch.id, requestId);
+  assert.equal(batch.comments[0].id, returned[0].id); assert.equal(returned.length, 1);
+  const directory = path.join(await projects.stateDirectory(reopened.id), 'reviews');
+  const file = path.join(directory, 'codex-batch-' + batch.id + '.json'), archive = await fs.readFile(file);
+  assert.equal(JSON.parse(archive.toString()).id, batch.id);
+  assert(!(await fs.readdir(directory)).includes('result-' + batch.id + '.json'));
+  const report = () => results.forRequests(reopened.id, [requestId]);
+  assert.deepEqual(summarizeReviewResults(await report(), []), { saved: 1, waiting: 1, inComments: 0, outside: 0, waitingResults: 1 });
+  assert.equal((await results.forRequests(reopened.id, [randomUUID()])).items.length, 0);
+
+  let current: BufferInput = { projectId: reopened.id, text: source, review: reopened.review };
+  let items: WaitingResult[] = [], tries = 0;
+  const failures: unknown[] = [];
+  const inbox = new ResultInbox({ input: () => current, locked: () => false, autoAddComments: () => false, begin: () => () => {},
+    api: { waitingResults: id => results.list(id), acknowledgeResult: async ({ projectId, resultId, outcome }) => {
+      if (++tries === 1) throw new Error('Injected receipt failure after recovery');
+      await results.acknowledge(projectId, resultId, outcome);
+    } },
+    install: comments => { current = { ...current, review: { ...current.review, comments } }; },
+    flush: async () => { await projects.persist(current); }, changed: visible => { items = visible; }, error: error => failures.push(error)
+  });
+  await inbox.refresh(); await inbox.handle(batch.id, 'adopted');
+  assert.equal(failures.length, 1); assert.equal(items.length, 1); assert.equal(current.review.comments.length, 1);
+  const decided = { ...current.review.comments[0], decision: 'dismissed' as const, rejectionReason: 'Keep the quotation.', draft: 'Author wording.' };
+  current = { ...current, review: { ...current.review, comments: [decided] } };
+  await projects.persist(current);
+  await inbox.handle(batch.id, 'adopted');
+  assert.equal(tries, 2); assert.equal(items.length, 0); assert.deepEqual(current.review.comments, [decided]);
+  assert.deepEqual(summarizeReviewResults(await report(), current.review.comments), { saved: 1, waiting: 0, inComments: 1, outside: 0, waitingResults: 0 });
+  // A subsequently available inbox copy uses the same ID and receipt bytes.
+  await results.retain(reopened.id, batch);
+  assert.deepEqual(await fs.readFile(path.join(directory, 'result-' + batch.id + '.json')), archive);
+  assert.equal((await report()).items.length, 1);
+  const misplaced = randomUUID();
+  await fs.writeFile(path.join(directory, 'result-' + batch.id + '.json'), JSON.stringify({ ...JSON.parse(archive.toString()), originRequestId: misplaced }));
+  assert.equal((await report()).items[0].receipt, 'adopted');
+  assert.equal((await results.forRequests(reopened.id, [misplaced])).items.length, 0);
+  assert.equal((await results.list(reopened.id)).items.length, 0);
+  const final = await projects.open(f.file);
+  assert.deepEqual(final.review.comments, [decided]); assert.equal(modelCalls, 1);
+  assert.deepEqual(await fs.readFile(file), archive); assert.equal(await fs.readFile(f.file, 'utf8'), source);
 });

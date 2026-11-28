@@ -14,7 +14,7 @@ const binary = option('--codex') ?? await verifyManagedCodex(repo);
 const exists = file => fs.access(file).then(() => true, () => false);
 
 if (option('--worker')) {
-  const client = new CodexClient(option('--worker'), binary);
+  const client = new CodexClient(option('--worker'), binary, undefined, undefined, process.env.CODEX_HOME);
   process.once('SIGTERM', () => void client.stop().finally(() => process.exit(1)));
   try { console.log(JSON.stringify(await client.checkIsolation())); }
   catch (error) { console.error(error instanceof Error ? error.message : String(error)); process.exitCode = 1; }

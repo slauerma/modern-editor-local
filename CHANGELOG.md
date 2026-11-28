@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.9.0 — Paper windows and review continuity
+
+- Open another paper with **File → New paper window** (Command+Shift+N). Each paper has its own review, model override, Stop button, Side Chat and PDF. Opening a paper that is already open focuses its window. Clearing older builds applies to the active paper.
+- Select a rewritten passage and choose **Review this passage again** on its stale comment. Codex reassesses the earlier concern against the selection. The original comment and discussion remain available in History. After reopening a long paper, **Resume sections on saved draft** continues from the first unfinished section using the saved draft and instructions.
+- Preview a LaTeX `\ref` on hover or at the caret, and complete labels as you type. Suggestions use the current root source, including unsaved edits.
+- Update the managed Codex CLI to **0.170.0**. New setups use **GPT-6.2 Sol · Extra high · Fast**. Review and Side Chat also offer **GPT-6.2 Astra** when available for the account. Existing model choices are preserved.
+- Give ME its own Codex sign-in and conversation storage. **Settings → Sign in for ME…** connects the editor. **Reconnect review** lets an older paper resume with its saved history. A Side Chat reply stays with the review that was active when the question was sent, even if you start a fresh review while waiting.
+- Keep untouched source files byte-identical on Save. Real edits preserve macOS permissions, file attributes and existing line endings. Closing an unchanged paper preserves another window’s unsaved recovery. ME keeps competing drafts recoverable and shows only attributable legacy source backups.
+- Bind saved reference grants and paper conversations to the containing folder as well as the source path. An unrelated project placed at the same path starts with its own context. Older records whose owner cannot be verified are kept on disk. Custom executable changes require a file-picker selection. ME keeps its compiler logs and recovery metadata outside the compiler’s output directory.
+- Keep typing at the same position after Save, keep keyboard focus inside **Inspect request**, and apply Undo to the active feedback field. Review history records success after ME validates and saves an answer. Saved suggestions can be added again locally after a delivery failure.
+
 ## 1.8.0 — Review workflows and local data
 
 - Default reviews to GPT-6.1 Sol with Extra high (`xhigh`) effort and Fast speed. Preserve explicit saved model and paper preferences.

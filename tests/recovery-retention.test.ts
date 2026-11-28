@@ -5,6 +5,7 @@ import path from 'node:path';
 import { ProjectService } from '../src/main/project-service.ts';
 import { commentSchema } from '../src/shared/contracts.ts';
 import { digest } from '../src/main/files.ts';
+import { inspectSourceRecovery } from '../src/main/source-export.ts';
 
 async function fixture() {
   await fs.mkdir('.test-runs', { recursive: true });
@@ -48,4 +49,75 @@ test('recovery deduplication preserves changes to proposals, notes, decisions, m
     assert(records.some(r => r.text === text && r.baseDiskHash === digest(f.text)));
     assert(records.some(r => r.text === text && r.baseDiskHash === digest(text)));
   } finally { await fs.rm(f.root, { recursive: true, force: true }); }
+});
+
+test('an unchanged close preserves another writer’s active draft and comments byte-for-byte', async t => {
+  const f = await fixture();
+  t.after(() => fs.rm(f.root, { recursive: true, force: true }));
+  const second = new ProjectService(path.join(f.root, 'second-cache')), paper = await second.open(f.file);
+  const text = f.text + ' Work saved only in recovery.';
+  await f.service.persist({ projectId: f.project.id, text, review: f.review });
+  const session = path.join(f.recovery, 'session.json'), sidecar = path.join(f.recovery, '../review.json');
+  const before = await Promise.all([session, sidecar].map(file => fs.readFile(file)));
+  await second.persist({ projectId: paper.id, text: paper.text, review: paper.review });
+  await second.close(paper.id);
+  assert.deepEqual(await Promise.all([session, sidecar].map(file => fs.readFile(file))), before);
+  const reopened = await f.service.open(f.file);
+  assert.equal(reopened.text, text);
+  assert.equal(reopened.review.comments[0].id, 'c1');
+  assert((await inspectSourceRecovery(f.file)).choices.some(choice => choice.text === text));
+  assert.equal(await fs.readFile(f.file, 'utf8'), f.text);
+});
+
+test('a second writer’s edit retains the previous writer’s latest session, including review-only changes', async t => {
+  const f = await fixture();
+  t.after(() => fs.rm(f.root, { recursive: true, force: true }));
+  const second = new ProjectService(path.join(f.root, 'second-cache')), paper = await second.open(f.file);
+  await f.service.persist({ projectId: f.project.id, text: f.text, review: f.review });
+  const review = { ...f.review, comments: [{ ...f.review.comments[0], replyDraft: 'Keep this note.' }] };
+  await f.service.persist({ projectId: f.project.id, text: f.text, review });
+  const session = path.join(f.recovery, 'session.json'), previous = await fs.readFile(session);
+  const secondInput = { projectId: paper.id, text: 'A different draft.', review: paper.review };
+  await second.persist(secondInput);
+  await second.persist({ ...secondInput, text: 'A further edit.' });
+  const files = (await fs.readdir(f.recovery)).filter(name => name.startsWith('conflict-'));
+  assert.equal(files.length, 1);
+  assert.deepEqual(await fs.readFile(path.join(f.recovery, files[0])), previous);
+  assert(JSON.parse(await fs.readFile(session, 'utf8')).revision > JSON.parse(previous.toString()).revision);
+  await f.service.persist({ projectId: f.project.id, text: f.text, review });
+  const reopened = await f.service.open(f.file);
+  assert.equal(reopened.text, 'A further edit.');
+  assert.equal(reopened.review.comments.length, 0);
+});
+
+test('an untouched paper in a read-only folder can close, and changed recovery still reports a write failure', async t => {
+  const f = await fixture(), folder = path.join(f.root, 'read-only'), file = path.join(folder, 'example.txt');
+  await fs.mkdir(folder);
+  t.after(async () => { await fs.chmod(folder, 0o755); await fs.rm(f.root, { recursive: true, force: true }); });
+  await fs.writeFile(file, f.text);
+  await fs.chmod(folder, 0o555);
+  if (await fs.access(folder, fs.constants.W_OK).then(() => true, () => false)) return t.skip('A read-only folder is required');
+  const p = await f.service.open(file), clean = { projectId: p.id, text: p.text, review: p.review };
+  await f.service.persist(clean);
+  await assert.rejects(f.service.persist({ ...clean, text: 'Unsaved change' }), { code: 'EACCES' });
+  await f.service.persist(clean);
+  await f.service.close(p.id);
+  assert.deepEqual(await fs.readdir(folder), ['example.txt']);
+  assert.equal(await fs.readFile(file, 'utf8'), f.text);
+});
+
+test('undoing an edit after a partial recovery write restores the original session and review', async t => {
+  const f = await fixture();
+  t.after(() => fs.rm(f.root, { recursive: true, force: true }));
+  const sidecar = path.join(f.recovery, '../review.json'), session = path.join(f.recovery, 'session.json');
+  await fs.mkdir(sidecar);
+  await assert.rejects(f.service.persist({ projectId: f.project.id, text: 'Draft', review: f.review }), { code: 'EISDIR' });
+  assert.equal(JSON.parse(await fs.readFile(session, 'utf8')).text, 'Draft');
+  await fs.rmdir(sidecar);
+  await f.service.persist({ projectId: f.project.id, text: f.project.text, review: f.project.review });
+  const reopened = await f.service.open(f.file);
+  assert.equal(reopened.text, f.project.text);
+  assert.equal(reopened.recovered, false);
+  assert.equal(reopened.review.comments.length, 0);
+  assert.equal(JSON.parse(await fs.readFile(sidecar, 'utf8')).comments.length, 0);
 });

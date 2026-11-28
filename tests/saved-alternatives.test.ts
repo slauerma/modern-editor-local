@@ -144,7 +144,7 @@ test('Quick alternative uses Sol Low and one-option output with local context re
   assert.equal(noOptions?.schemaVersion, 1);
   assert.equal(await fs.readFile(f.file, 'utf8'), source);
   const context = replyContext({ ...request, text: 'a'.repeat(10000) + source, comment: { ...c(), from: 10000, to: 10000 + original.length } });
-  assert(!('nearbySource' in context)); assert.equal(context.scope.from, 10000); assert.equal(context.scope.to, 10000 + original.length);
+  assert(!('nearbySource' in context)); assert.equal(context.scope.fileId, 'nearby-passage'); assert.equal(context.scope.to - context.scope.from, original.length);
 });
 
 test('automatic arrival preference is paper-specific and defaults on for older workspace files', () => {

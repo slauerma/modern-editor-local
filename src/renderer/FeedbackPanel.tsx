@@ -1,6 +1,7 @@
 import { CommentUpdates } from './CommentUpdates.tsx';
 import { useDialogFocus } from './use-dialog-focus.ts';
 import { useEffect, useRef, useState } from 'react';
+import { flushSync } from 'react-dom';
 import type { Comment } from '../shared/contracts.ts';
 import { feedbackDelivery, type FeedbackDelivery, type FeedbackRecord } from '../shared/feedback.ts';
 import { FEEDBACK_BYTES, nextFeedbackBatch, type PrepareFeedback } from '../shared/feedback-batches.ts';
@@ -10,7 +11,7 @@ import './feedback.css';
 
 type Props = { autoAdd: boolean; onAutoAdd(value: boolean): void; projectId: string; open: boolean; text: string; comments: Comment[]; disabled: boolean; contextId?: string; onClose(): void;
   onPrepare(input: Omit<PrepareFeedback, 'projectId' | 'text'>): Promise<FeedbackRecord>;
-  onConvert(record: FeedbackRecord, all: boolean): Promise<FeedbackRecord>; onPause(): Promise<void>;
+  onConvert(record: FeedbackRecord, all: boolean, onBatch: (record: FeedbackRecord) => void): Promise<FeedbackRecord>; onPause(): Promise<void>;
   onAdopt(record: FeedbackRecord, ids: string[], text: string): Promise<void>; onPreview(record: FeedbackRecord): void; onInspect(id: string): void; navigationDisabled: boolean };
 const deliveryLabel = { 'in-comments': 'In Comments', rejected: 'Matched a prior rejection', available: 'Available to add' };
 function DeliveryDetail({ entry, onInspect, disabled }: { entry: FeedbackDelivery; onInspect(id: string): void; disabled: boolean }) {
@@ -60,7 +61,7 @@ export function FeedbackPanel({ autoAdd, onAutoAdd, projectId, open, text, comme
     if (!mounted.current) return;
     setRecords(prior => [saved, ...prior.filter(r => r.id !== saved.id)]); setActive(saved.id); setSelected([]);
   }
-  function convert(all: boolean) { if (record) void act(async () => { setConverting(true); keep(await onConvert(record, all)); }); }
+  function convert(all: boolean) { if (record) void act(async () => { setConverting(true); await onConvert(record, all, saved => { if (mounted.current) setRecords(prior => [saved, ...prior.filter(r => r.id !== saved.id)]); }); }); }
   return <div className="feedback-overlay" hidden={!open}><section ref={panel} tabIndex={-1} className="feedback-panel" role="dialog" aria-modal="true" aria-label="Import outside feedback">
     <div className="recovery-heading"><h2>Outside feedback</h2><button aria-label="Close outside feedback" onClick={onClose}>×</button></div>
     <p>Prepare a numbered Markdown review or JSON comments locally, then convert it with Codex in saved batches. There is no 30-comment total limit. Your manuscript stays unchanged until you accept an imported suggestion.</p>
@@ -71,7 +72,15 @@ export function FeedbackPanel({ autoAdd, onAutoAdd, projectId, open, text, comme
       {!context && <><label>Source label<input aria-label="Feedback source label" maxLength={200} value={label} onChange={e => setLabel(e.target.value)} disabled={busy} /></label>
         <label>Feedback<textarea aria-label="Outside feedback text" value={raw} disabled={busy} onChange={e => setRaw(e.target.value)} onPaste={e => {
           const pasted = e.clipboardData.getData('text/plain'), field = e.currentTarget;
-          if (pasted) { e.preventDefault(); setRaw(field.value.slice(0, field.selectionStart) + pasted + field.value.slice(field.selectionEnd)); }
+          const from = field.selectionStart, to = field.selectionEnd;
+          // Let Chromium edit a passage with its normal caret and Undo history.
+          // Import a whole report in one update and preserve verbatim line endings.
+          if (!pasted || ((from !== 0 || to !== field.value.length) && !pasted.includes('\r'))) return;
+          e.preventDefault();
+          const next = field.value.slice(0, from) + pasted + field.value.slice(to);
+          flushSync(() => setRaw(next));
+          const caret = from + pasted.replace(/\r\n?/g, '\n').length;
+          field.setSelectionRange(caret, caret);
         }} placeholder="1. Location, passage, concern and optional replacement…" /></label>
         <small>{bytes.toLocaleString()} / {FEEDBACK_BYTES.toLocaleString()} bytes</small>
       </>}

@@ -45,8 +45,13 @@ test('a corrupt recent list is preserved and does not prevent opening a paper', 
   const opened = await new ProjectService(f.runtime).open(file); assert.match(opened.notices.join(' '), /recent-project list/);
   assert.equal(await fs.readFile(registry, 'utf8'), '{broken');
 });
-test('the previous single resume record is available without scanning source directories', async t => {
+test('a path-only shortcut stays recognizable and requires Locate once to bind its folder', async t => {
   const f = await fixture(t), file = path.join(f.root, 'old.txt'); await fs.writeFile(file, 'Previous work');
   await fs.writeFile(path.join(f.runtime, 'last-project.json'), JSON.stringify({ path: file }));
-  const items = (await f.store.list()).items; assert.equal(items.length, 1); assert.equal(await f.store.resolve(items[0].id), file);
+  const items = (await f.store.list()).items; assert.equal(items.length, 1); assert.equal(items[0].path, file); assert.equal(items[0].available, false);
+  await assert.rejects(f.store.resolve(items[0].id), /Locate paper/);
+  const service = new ProjectService(f.runtime);
+  await assert.rejects(service.resume(), /Locate paper/);
+  await service.open(file);
+  assert.equal((await service.resume())?.path, file);
 });

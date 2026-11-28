@@ -1,4 +1,16 @@
+import { z } from 'zod';
 import type { ReviewRequest } from './contracts.ts';
+
+export const sectionDraftSchema = z.object({
+  text: z.string().min(1).max(2000000), instructions: z.string().max(10000), localEditsOnly: z.boolean(),
+  conversationMode: z.enum(['continue','fresh'])
+}).strict();
+export const savedSectionReviewSchema = sectionDraftSchema.extend({
+  rootFile: z.string().min(1), id: z.string().uuid(), conversationId: z.string().uuid().optional(), startedAt: z.string().datetime(),
+  completed: z.number().int().min(0).max(40), total: z.number().int().min(1).max(40)
+});
+export type SectionDraft = z.infer<typeof sectionDraftSchema>;
+export type SavedSectionReview = z.infer<typeof savedSectionReviewSchema> & { resumeProblem?: string };
 
 export type Section = { from: number; to: number; label: string };
 export function reviewSections(text: string): Section[] {
@@ -37,7 +49,7 @@ export class SectionReview {
     return result;
   }
   private dropQuestion() { const pending = this.priority; this.priority = undefined; pending?.resolve(false); }
-  async stop() { if (!this.running) return; this.stopped = true; this.paused = false; this.dropQuestion(); this.wake?.(); this.update('stopping'); await this.ports.cancel(); }
+  async stop() { this.stopped = true; if (!this.running) return; this.paused = false; this.dropQuestion(); this.wake?.(); this.update('stopping'); await this.ports.cancel(); }
   private async boundary(last = false) {
     while (!this.stopped) {
       const question = this.priority;
@@ -52,12 +64,12 @@ export class SectionReview {
       this.update('paused'); await new Promise<void>(resolve => { this.wake = resolve; }); this.wake = undefined;
     }
   }
-  async run(request: Omit<ReviewRequest, 'from' | 'to'>) {
+  async run(request: Omit<ReviewRequest, 'from' | 'to'>, completed = 0) {
     if (this.running) throw new Error('A section review is already running.');
-    const sections = reviewSections(request.text); this.running = true; this.stopped = false; this.paused = false;
-    this.progress = { phase: 'running', completed: 0, total: sections.length, label: '' };
+    const sections = reviewSections(request.text); this.running = true; this.paused = false;
+    this.progress = { phase: 'running', completed, total: sections.length, label: '' };
     try {
-      for (const section of sections) {
+      for (const section of sections.slice(completed)) {
         await this.boundary();
         if (this.stopped) break;
         this.progress = { ...this.progress, label: section.label }; this.update('running');
@@ -68,6 +80,6 @@ export class SectionReview {
       await this.boundary(true);
       this.update(this.stopped ? 'stopped' : 'complete');
     } catch (error) { this.update(this.stopped ? 'stopped' : 'failed'); if (!this.stopped) throw error; }
-    finally { this.dropQuestion(); this.running = false; this.wake = undefined; }
+    finally { this.dropQuestion(); this.running = false; this.stopped = false; this.wake = undefined; }
   }
 }

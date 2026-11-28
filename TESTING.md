@@ -26,6 +26,10 @@ Reference tests cover remembered native-picker grants, current unsaved text, bou
 
 `tests/project-cleanup.test.ts` covers full inventories, verified recovery archives, changed files and archive copies, ownership, links, partial failures, and reopening without restoring cleared legacy records. After building, run `node scripts/check-project-cleanup.mjs --playwright-package /path/to/playwright/package.json` for the isolated desktop workflow: normal close, Save before cleanup, full paths/dates/sizes, cancellation, in-flight writes, refreshed confirmation and reopening. It uses synthetic papers and a separate profile, without model calls. Set `ME_TEST_EVIDENCE` to preserve screenshots and the result outside the disposable run.
 
+## Editing two papers
+
+After building, run `node scripts/check-paper-windows.mjs --playwright-package /path/to/playwright/package.json` with local TeX. The check opens two synthetic papers, verifies duplicate-file focus, uses a different model in each and keeps one review and its PDF open while the other paper stops, clears builds or closes. It also tests passage reassessment with Accept and Undo, LaTeX reference previews and completion, resuming a section review after reopening, and recovering from a failed Quit. Model replies are controlled. Set `ME_TEST_EVIDENCE` to choose where to save screenshots and results.
+
 ## Parallel review, Side Chat and anchor repair
 
 After building, run `node scripts/check-parallel-codex.mjs --playwright-package /path/to/playwright/package.json` for isolated desktop checks of simultaneous requests, model selection during review, independent cancellation, streamed comments, Undo and closing with work in flight. It uses synthetic text and controlled model replies. Set `ME_TEST_EVIDENCE` to retain the result and screenshots outside the disposable run. Unit tests also cover concurrent review-history and source-use commits.
@@ -34,11 +38,23 @@ After building, run `node scripts/check-parallel-codex.mjs --playwright-package 
 
 Review-continuation tests in `tests/review-conversation.test.ts` cover persisted thread resumption across app-server restarts, explicit Fresh review, paper/history separation, current source and author decisions, failure/cancellation, section continuity, rejection-reason Undo, and cumulative usage accounting. After building, `node scripts/check-review-continuity.mjs --playwright-package /path/to/playwright/package.json` checks the controls, optional reasons, saved instructions, history and close/reopen in an isolated Electron profile with controlled model replies. Set `ME_TEST_EVIDENCE` to preserve screenshots and the result receipt outside the disposable run.
 
+The same workflow check covers **Reconnect review**, preservation of saved exchanges, and the Settings sign-in/cancel controls with controlled authentication replies. `node --experimental-strip-types scripts/check-review-storage.mjs` checks the real pinned CLI’s separate home and effective SQLite location despite conflicting inherited settings. It obtains and validates an official sign-in URL without opening it, then cancels; it never signs in or starts a model turn. The login callback needs permission to listen on localhost. Owned children must exit; an independent test client must survive login cancellation. Persistent resumed turns and reading tools are checked separately against the localhost synthetic provider below. These checks do not establish access to a real account.
+
 For a live smoke check, use a synthetic paper: establish a harmless agreed term, Continue after editing the draft, and verify both remembered terminology and the newly read source. Fresh should start separately. Record actual timings and reported usage; a short smoke check does not establish a performance benefit.
 
 `tests/anchor-repair.test.ts` covers exact candidate selection, missing/uncertain wording, stale-result rejection, cancellation, one-step Undo, background arrivals and persistence. The service test asserts Sol with High effort and Fast mode, independent of paper settings.
 
 After building, run `node scripts/check-anchor-repair.mjs --playwright-package /path/to/playwright/package.json` with an existing Playwright installation. It uses an isolated Electron profile and synthetic text to check the warning and Details actions, Undo, edits during a request, cancellation, close/reopen, and Review → Model → Save settings without losing review instructions. Model replies and the catalog are controlled; this check sends no source to a model. `ME_TEST_EVIDENCE` can select the screenshot/receipt directory. Successful disposable runs are removed after Electron exits.
+
+## Executable selection boundary
+
+The tool-settings and managed-Codex unit tests cover rejected unselected paths, tool-specific native choices, discard, stale picker completion, saved custom installations, legacy migration, supported symlink paths and configuring one tool while the other is unavailable. After building, run:
+
+```sh
+node scripts/check-executable-authority.mjs --playwright-package /path/to/playwright/package.json
+```
+
+This uses real Electron IPC and synthetic child executables in an isolated runtime/profile. It tries both Codex and TeX paths through Save, Check setup, model listing, sign-in and copied diagnostics; none may launch or persist an unselected tool. It also checks positive selection/use, discard, Settings close, renderer reload/loss, delayed picker completion and saved choices. Native file-dialog results and browser sign-in are controlled; it uses no real account or remote model request. It does not establish OS sandboxing or trust in a selected binary. Set `ME_TEST_EVIDENCE` to retain screenshots and results outside the disposable run.
 
 ## Real TeX integration
 
@@ -63,6 +79,8 @@ The compile suite requires the MacTeX locations documented in the README. It exe
 Large-folder cases include an unrelated 60 MB file, computed inputs requiring an explicit unverified preview, preserved earlier PDFs and cancellation during local planning.
 
 Compile tests run serially and may take several minutes. They write logs, temporary paper copies, and compiled output under `.test-runs/` and `test-evidence/`. These directories and the generated fixture graphics are ignored. A missing TeX package or binary should be fixed in the local installation before retrying the relevant test.
+
+`tests/build-records.test.ts` uses synthetic compilers and canary files to check log/metadata symlinks, hardlinks, directory replacement, retained-handle races, forged legacy markers, bounded artifact reads, conservative cleanup, cold PDF restoration and interrupted storage migration. The real compile suite also checks prepared BMP source restoration, failed/cancelled builds and source recovery. These checks harden file handling; they do not establish an OS sandbox for TeX.
 
 Beamer regressions are included in `test:compile`, or run `node --experimental-strip-types --test tests/beamer.integration.ts` separately. They compile synthetic 16:9 presentation and 4:3 handout decks, exercise inline prose in frames/lists/blocks/columns, verify actual comparison anchors and explicit code omissions, and detect an overflowing slide. Unit tests also protect repeated-title/untitled frame insertion/deletion and exact source reconstruction. For desktop checks, try **Fit page** with a wide PDF pane in a short window, reopen the paper, search a slide title in Outline, and inspect a marked slide. Live Sol checks, when requested separately, must use actual rendered pages and report crowding even when TeX succeeds.
 
@@ -107,7 +125,7 @@ After `npm run build` and `npm start`, choose **Try the working sample**. It has
 5. Click ordinary **Accept** and confirm that the PDF is marked older and no build starts. Undo, then choose **Accept & compile** on a clean suggestion: it should compile once, apply and retain the accepted comment while you inspect the PDF highlight. Use Next comment to continue; the source remains unsaved until Save.
 6. Put one pending comment in Later. Use **Details → Reject all remaining (N)**, inspect History, and Undo once. Confirm the pending batch returns, Later remains set, and source text and discussions are unchanged.
 7. Add an author question to a source selection and rewrite that passage. Use **Link question to current selection** and verify that the card retains Earlier wording beside the Linked current passage. Undo the link and confirm the source stays unchanged by linking. Replacement suggestions must still require exact original text for reattachment.
-8. Open Help and Settings, verify version **1.8.0**, inspect the Changelog, and use **Copy setup details**. Inspect the copied summary for editor/OS/Codex/TeX versions and check status, with no paper text, paths or account data.
+8. Open Help and Settings, verify version **1.9.0**, inspect the Changelog, and use **Copy setup details**. Inspect the copied summary for editor/OS/Codex/TeX versions and check status, with no paper text, paths or account data.
 9. Save, compare with the retained original, and reopen the sample to check saved comments and source. Test Undo before quitting; its history is session-only.
 10. At 1000 × 740, switch Source/PDF tabs; at a larger size, test all View arrangements. Verify source Undo, replacement edits, PDF reading position and zoom survive. Check long contextual diffs, Clean/Edit switching, visible package additions, search/copy, and manual scrolling during a pending PDF jump.
 11. Make an unsaved edit, then **Close project**. Confirm Home has no paper panes or old chat/error context, and restarting stays at Home. Reopen the same paper and check recovered source, comments and reading position. Try closing during a review/build; late results must not reappear on Home. A failed recovery write must keep the project open.
@@ -128,9 +146,9 @@ For a manual chat smoke check, paste/drop an image, inspect its thumbnail and co
 
 On a synthetic paper, request a short language review. Ask one resulting comment, “Make the suggested change more compact.” Check that the reply's exact **Suggested wording** is readable separately from the explanation. **Use this wording** should update the proposal only; inspect it, accept it, then Save. Also check cancellation and any reported unsupported effort/Fast setting as needed.
 
-In Settings, load the model catalog, choose an available GPT‑6.1 Sol or GPT‑6 Luna, save, and verify the choice survives restart. Test each model you intend to use; catalog availability alone does not prove a completed live request. Returning to **Use Codex default** should remove the editor’s explicit choice.
+In Settings, load the model catalog and choose **GPT-6.2 Sol** or **GPT-6.2 Astra** if your account offers it. Save, restart ME and verify the choice. Send a review with each model you intend to use. Returning to **Use Codex default** should clear the editor’s explicit choice.
 
-Live requests use your separately configured CLI and account and may consume service usage. They are not part of the automatic test commands above. Do not treat controlled model replies as evidence of live connection or model quality.
+Live requests use the account signed in through ME and can consume its allowance. The automatic tests above use controlled replies. Use the optional live check to verify your account connection and assess the suggestions.
 
 ## Incremental review and model refresh
 
@@ -142,7 +160,9 @@ Live requests use your separately configured CLI and account and may consume ser
 node --experimental-strip-types scripts/check-codex-isolation.mjs
 ```
 
-The probe defaults to the editor-managed CLI installed by `npm ci --ignore-scripts`. Use `--codex /absolute/path/to/codex` for another executable location. The currently supported runtimes are **0.153.4**, **0.154.0-alpha.6.2**, **0.155.0-alpha.2.6**, **0.155.0-alpha.9.2**, **0.160.1** and **0.163.0**; an unknown version must fail closed. The script uses a disposable Codex home and synthetic trusted project under `.test-runs/`, without copying credentials or changing your normal configuration. It never starts a model turn.
+The probe defaults to the editor-managed CLI installed by `npm ci --ignore-scripts`. Use `--codex /absolute/path/to/codex` for another executable location. The currently supported runtimes are **0.153.4**, **0.154.0-alpha.6.2**, **0.155.0-alpha.2.6**, **0.155.0-alpha.9.2**, **0.160.1**, **0.163.0** and **0.170.0**; an unknown version must fail closed. The script uses a disposable Codex home and synthetic trusted project under `.test-runs/`, without copying credentials or changing your normal configuration. It never starts a model turn.
+
+To check each 6.2 model, run `scripts/check-reference-protocol.mjs` with Node, the CLI path and `ME_TEST_CODEX_MODEL` set to `gpt-6.2-sol` or `gpt-6.2-astra`. The synthetic localhost responder exercises fresh and resumed turns, including a refused write and a progress announcement with and without a final answer.
 
 The positive control demonstrates that the old empty-table override starts a harmless MCP server and exposes its tool. The corrected cases use the actual editor client, with inherited home configuration, home plus trusted-project configuration, and an inherited desktop-launcher identity. All must report every server disabled, expose no MCP tools/resources, and leave the startup markers absent. The probe uses automatic tool approval settings to ensure that rejecting approval callbacks is not mistaken for disabling a server. It records CLI version and tested source hashes in ignored `test-evidence/`.
 

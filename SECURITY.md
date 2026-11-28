@@ -26,9 +26,14 @@ is not supported.
 - TeX subprocesses run as the local user. Disabling shell escape and validating
   copied inputs does not provide an operating-system sandbox. Compile trusted
   documents.
-- AI requests use the separately installed Codex CLI and account. Review the
-  context preview before sending sensitive material; the request can leave the
-  machine.
+- ME keeps captured compiler logs and build ownership/restoration records outside
+  the compiler output folder. Output links cannot redirect those host writes;
+  linked or replaced build folders are rejected. Legacy output-side markers do
+  not authorize restoration or cleanup. This separation does not isolate ME
+  from a compromised process running as the same user.
+- ME includes a pinned Codex CLI and uses its own Codex sign-in. You can
+  select a supported executable in Settings. Check the context preview to see
+  what a request can send to the configured service.
 - Document sidecars, recovery data, test evidence, and development runtime
   folders can contain source text and local paths. Git ignore rules do not
   remove files already committed to history.

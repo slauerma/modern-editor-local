@@ -25,12 +25,13 @@ test('managed CLI version mismatch stops before reading configuration or sending
   await assertExited(directory);
 });
 
-test('the model catalog exposes Sol and Luna without creating a thread or sending a prompt', async () => {
+test('the model catalog exposes Sol, Astra and older choices without creating a thread or sending a prompt', async () => {
   const { client, directory } = await fixture();
   await fs.mkdir(directory, { recursive: true });
   for (const flag of ['gpt6-models', 'model-pagination', 'new-version']) await fs.writeFile(path.join(directory, flag), '');
   const models = await client.listModels();
-  assert.deepEqual(models.map(m => m.id), ['gpt-6.1-sol', 'gpt-6-sol', 'gpt-6-luna', 'fixture-model']);
+  assert.deepEqual(models.map(m => m.id), ['gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-sol', 'gpt-6-sol', 'gpt-6-luna', 'fixture-model']);
+  assert.deepEqual(models.slice(0, 2).map(m => m.name), ['GPT-6.2 Sol', 'GPT-6.2 Astra']);
   assert(models.every(m => m.images && m.fast && m.efforts.includes('max')));
   const requests = JSON.parse(await fs.readFile(path.join(directory, 'requests.json'), 'utf8'));
   assert.equal(requests.filter((r: any) => r.method === 'model/list').length, 2);
@@ -49,6 +50,18 @@ test('new runtime disables automatic model routing and keeps explicit choices', 
     assert(!calls.some((r: any) => r.method === 'turn/start'));
     await fs.unlink(path.join(directory, flag)); await assertExited(directory);
   }
+});
+
+test('0.170 only accepts an explicit final answer from the acknowledged turn', async () => {
+  const { client, directory } = await fixture();
+  await fs.mkdir(directory, { recursive: true });
+  for (const flag of ['new-version', 'delay-turn-response']) await fs.writeFile(path.join(directory, flag), '');
+  await assert.rejects(client.run('announcement-only', replyOutputSchema, () => {}),
+    (error: unknown) => error instanceof InvalidCodexResponse && error.responseText === '');
+  assert.deepEqual(await client.run('announcement-then-final', replyOutputSchema, () => {}), { reply: 'finished' });
+  await fs.writeFile(path.join(directory, 'enabled-input'), '');
+  await assert.rejects(client.run('normal', replyOutputSchema, () => {}), /interaction restrictions/);
+  await assertExited(directory);
 });
 
 test('model metadata retains replacement notices but not arbitrary migration text or links', () => {
@@ -72,17 +85,19 @@ test('time to first saved batch is recorded separately from response text and to
   await assertExited(directory);
 });
 
-for (const selected of ['gpt-6.1-sol', 'gpt-6-sol', 'gpt-6-luna']) test(`explicit ${selected} is used for review and Side Chat and remains independent of the Codex default`, async () => {
+for (const selected of ['gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-sol', 'gpt-6-sol', 'gpt-6-luna']) test(`explicit ${selected} is used for review and Side Chat and remains independent of the Codex default`, async () => {
   const { client, directory } = await fixture();
   await fs.mkdir(directory, { recursive: true });
   for (const flag of ['gpt6-models', 'new-version']) await fs.writeFile(path.join(directory, flag), '');
   client.setModel(selected);
   for (const purpose of [undefined, 'help'] as const) {
-    await client.run('normal', replyOutputSchema, () => {}, 'max', true, undefined, { purpose });
+    await client.run('normal', replyOutputSchema, () => {}, 'xhigh', true, undefined, { purpose });
     const requests = JSON.parse(await fs.readFile(path.join(directory, 'requests.json'), 'utf8'));
     assert.equal(requests.find((r: any) => r.method === 'thread/start').params.model, selected);
     assert.equal(requests.find((r: any) => r.method === 'thread/start').params.config.features.goals, false);
-    assert.equal(requests.find((r: any) => r.method === 'turn/start').params.effort, 'max');
+    assert.equal(requests.find((r: any) => r.method === 'turn/start').params.effort, 'xhigh');
+    assert.equal(requests.find((r: any) => r.method === 'turn/start').params.serviceTierForTurn, 'fast');
+    assert.deepEqual(requests.find((r: any) => r.method === 'turn/start').params.environments, []);
     await assertExited(directory);
   }
   client.setModel(null);
@@ -530,4 +545,45 @@ test('account limit refresh reads only limits and initializes no thread or model
     assert.deepEqual(requests.map((r: any) => r.method), ['initialize', 'initialized', 'account/rateLimits/read']);
     assert.equal(requests[2].params.excludeResetCreditDetails, true); await assertExited(directory);
   } finally { await client.cancel(); await fs.rm(directory, { recursive: true, force: true }); }
+});
+
+
+test('ME sign-in opens only the official page and creates no thread or model turn', async () => {
+  const { client, directory } = await fixture();
+  const opened: string[] = [], debug: any[] = []; client.debugRecord = x => debug.push(x);
+  await client.signIn(async url => { opened.push(url); });
+  assert.deepEqual(opened, ['https://auth.openai.com/authorize?synthetic=1']);
+  const requests = JSON.parse(await fs.readFile(path.join(directory, 'requests.json'), 'utf8'));
+  assert.deepEqual(requests.filter((r: any) => r.id).map((r: any) => r.method), ['initialize', 'account/login/start']);
+  assert.deepEqual(debug, []);
+  const store = JSON.parse(await fs.readFile(path.join(directory, 'store.json'), 'utf8'));
+  assert.equal(store.home, client.home); assert.equal(store.sqlite, client.home);
+  await assertExited(directory);
+});
+
+test('cancelled, failed and unsafe sign-in release their owned child and permit another attempt', async () => {
+  const { client, directory } = await fixture();
+  await fs.mkdir(directory, { recursive: true });
+  await fs.writeFile(path.join(directory, 'hold-login'), '');
+  let opened!: () => void; const shown = new Promise<void>(resolve => { opened = resolve; });
+  const pending = client.signIn(async () => { opened(); });
+  const rejection = assert.rejects(pending, /cancelled/);
+  await shown; await client.cancel(); await rejection; await assertExited(directory);
+  await fs.unlink(path.join(directory, 'hold-login'));
+  for (const flag of ['unsafe-login', 'failed-login']) {
+    await fs.writeFile(path.join(directory, flag), '');
+    await assert.rejects(client.signIn(async () => { assert.notEqual(flag, 'unsafe-login'); }), /unsupported sign-in|did not complete/);
+    await fs.unlink(path.join(directory, flag)); await assertExited(directory);
+  }
+  await client.signIn(async () => {}); assert.equal(client.isBusy, false); await assertExited(directory);
+});
+
+test('missing ME sign-in stops before starting a thread or sending document content', async () => {
+  const { client, directory } = await fixture();
+  await fs.mkdir(directory, { recursive: true }); await fs.writeFile(path.join(directory, 'signed-out'), '');
+  await assert.rejects(client.run('Synthetic unpublished draft', replyOutputSchema, () => {}), /Sign in for ME/);
+  const requests = JSON.parse(await fs.readFile(path.join(directory, 'requests.json'), 'utf8'));
+  assert(!requests.some((r: any) => ['thread/start', 'thread/resume', 'turn/start'].includes(r.method)));
+  assert(!JSON.stringify(requests).includes('Synthetic unpublished draft'));
+  await assertExited(directory);
 });

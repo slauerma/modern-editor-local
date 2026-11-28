@@ -1,8 +1,8 @@
 // JSON readers and writers share a byte limit, including escaping/indentation.
 // TextEncoder also works in the renderer and matches Node's UTF-8 encoding.
 export const JSON_FILE_LIMIT = 32_000_000;
-export function serializeJSON(value: unknown, limit = JSON_FILE_LIMIT): string {
-  const content = JSON.stringify(value, null, 2);
+export function serializeJSON(value: unknown, limit = JSON_FILE_LIMIT, indentation = 2): string {
+  const content = JSON.stringify(value, null, indentation);
   if (content === undefined) throw new Error('Expected a JSON value.');
   if (new TextEncoder().encode(content).byteLength > limit) {
     throw new Error(`The complete JSON record exceeds ${limit} UTF-8 bytes. Reduce the review or discussion data before saving; existing saved files were preserved.`);

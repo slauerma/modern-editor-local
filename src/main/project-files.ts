@@ -34,10 +34,12 @@ export class ProjectFilesService {
     const home = documentStatePath(paper.path);
     if (await regularDirectory(home)) {
       await add(home, 'Saved state', 'Paper state folder');
-      for (const name of ['review.json', 'settings.json', 'workspace.json', 'baseline.json', 'document.json', 'backups', 'recovery', 'reviews', 'feedback', 'change-journal.json']) await add(path.join(home, name), 'Saved state');
+      for (const name of ['review.json', 'settings.json', 'workspace.json', 'baseline.json', 'document.json', 'backups', 'recovery', 'reviews', 'feedback', 'change-journal.json', 'section-review.json']) await add(path.join(home, name), 'Saved state');
     }
-    await add(path.join(this.chatDirectory, digest(paper.path) + '.json'), 'Context & chat', 'Paper Side Chat');
-    try { for (const item of await this.references.files(projectId)) await add(item.path, 'Context & chat', item.name); }
+    try {
+      await add(path.join(this.chatDirectory, digest(this.projects.contextOwner(projectId)) + '.json'), 'Context & chat', 'Paper Side Chat');
+      for (const item of await this.references.files(projectId)) await add(item.path, 'Context & chat', item.name);
+    }
     catch { notices.push('Context locations could not be read. Their saved files are preserved; other paper files are listed below.'); }
     for (const pdf of this.compiler.availablePdfs(projectId)) await add(pdf.path, 'PDFs', pdf.name);
     this.projects.get(projectId);

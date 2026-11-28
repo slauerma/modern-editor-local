@@ -1,3 +1,4 @@
+import { editorWindowProbe } from './editor-window-probe.mjs';
 // Synthetic native workflow: real persistence/TeX/PDFs; model calls are disabled.
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -30,7 +31,7 @@ codex.client.run=async()=>{probe.modelCalls++;throw Error('No model calls are al
 globalThis.__writingProbe=probe;globalThis.__writingProjects=projects;globalThis.__writingCompiler=compiler;
 `;
 await build({ entryPoints:[path.join(appRoot,'src/main/index.ts')], outfile:path.join(copy,'dist/main.cjs'), bundle:true, platform:'node', format:'cjs', target:'node22', external:['electron'],
-  plugins:[{name:'writing-probe',setup(b){b.onLoad({filter:/src\/main\/index\.ts$/},async a=>({contents:await fs.readFile(a.path,'utf8')+injection,loader:'ts'}));}}] });
+  plugins: [editorWindowProbe(injection)] });
 const reader = await build({stdin:{contents:`
 import {EditorView} from '@codemirror/view';
 import {undoDepth} from '@codemirror/commands';
@@ -217,7 +218,7 @@ try {
   await screenshot('04-laptop-contextual-review');
   await button('Collapse comments').click();
   await button('Show comments (2)').click();await details().click();assert.equal(await automatic.isChecked(),false);await page.keyboard.press('Escape');
-  await actions('Close project'); await button('Close and keep data').click();await button('Open a LaTeX or text file').waitFor();await open();
+  await actions('Close project'); await button(/^Close (and keep data|with recovery copy)$/).click();await button('Open a LaTeX or text file').waitFor();await open();
   assert.equal(await page.locator('.discussion').count(),0);
   await details().click();assert.equal(await automatic.isChecked(),false);await page.keyboard.press('Escape');
   assert.equal(await fs.readFile(file,'utf8'),source);

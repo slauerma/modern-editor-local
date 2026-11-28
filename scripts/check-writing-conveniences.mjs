@@ -1,3 +1,4 @@
+import { editorWindowProbe } from './editor-window-probe.mjs';
 // Synthetic native workflow: real persistence/TeX/PDFs; model calls are disabled.
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -30,7 +31,7 @@ codex.client.run=async()=>{probe.modelCalls++;throw Error('No model calls are al
 globalThis.__writingProbe=probe;globalThis.__writingProjects=projects;globalThis.__writingCompiler=compiler;
 `;
 await build({ entryPoints:[path.join(appRoot,'src/main/index.ts')], outfile:path.join(copy,'dist/main.cjs'), bundle:true, platform:'node', format:'cjs', target:'node22', external:['electron'],
-  plugins:[{name:'writing-probe',setup(b){b.onLoad({filter:/src\/main\/index\.ts$/},async a=>({contents:await fs.readFile(a.path,'utf8')+injection,loader:'ts'}));}}] });
+  plugins: [editorWindowProbe(injection)] });
 const reader = await build({stdin:{contents:`
 import {EditorView} from '@codemirror/view';
 import {undoDepth} from '@codemirror/commands';
@@ -134,7 +135,7 @@ try {
   assert.deepEqual(await fs.readFile(destination),Buffer.from(expected));assert.equal(await fs.readFile(file,'utf8'),source);
   await button('Save').click();await poll(async()=>(await fs.readFile(file,'utf8')).includes('allocation is'),'source Save');
   await button('View ▾').click();await button('Classic view').click();await rail.getByRole('button',{name:'Write',exact:true}).click();
-  await actions('Close project'); await button('Close and keep data').click();await button('Open a LaTeX or text file').waitFor();await open();await page.locator('.workspace.layout-classic').waitFor();await classicGeometry('source',true);
+  await actions('Close project'); await button(/^Close (and keep data|with recovery copy)$/).click();await button('Open a LaTeX or text file').waitFor();await open();await page.locator('.workspace.layout-classic').waitFor();await classicGeometry('source',true);
   await rail.getByRole('button',{name:'Context',exact:true}).click();await button('Inspect / copy').click();assert.equal(await page.getByLabel('Saved context text',{exact:true}).inputValue(),context);await button('Close local references').click();
   await rail.getByRole('button',{name:'Guide',exact:true}).click();assert.equal(await page.getByLabel('Standing paper instructions',{exact:true}).inputValue(),'Keep notation and avoid stylistic rewrites.');await button('Close paper instructions').click();
   receipt.checks.push('Classic shown/hidden Notes and Write/View preserve source/Undo; Files inventory; exact PDF export; context/guidance/Classic reopen');

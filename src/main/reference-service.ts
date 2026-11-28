@@ -5,6 +5,7 @@ import { z } from 'zod';
 import { digest, atomicWrite, readRegularFile, readJSON, writeJSON } from './files.ts';
 import { AttachmentService } from './attachment-service.ts';
 import type { ProjectService } from './project-service.ts';
+import { contextPaperPath } from './recent-projects.ts';
 import { selectedTextLines, type AttachmentInventory } from '../shared/attachments.ts';
 import { REFERENCE_LIMITS as limits, referenceListSchema, referenceSearchSchema, referenceReadSchema, sourcesReceiptSchema, type ReferenceState, type SourcesReceipt, type SourcesHistory, type SourceUse } from '../shared/references.ts';
 import { searchReferenceText } from './reference-text.ts';
@@ -16,6 +17,7 @@ const storeSchema = z.object({ version: z.literal(1), paper: z.string(), roots: 
 type ReferenceStore = z.infer<typeof storeSchema>;
 type Root = z.infer<typeof rootSchema>;
 const nameOf = (file: string) => path.basename(file).replace(/[\u0000-\u001f\u007f]/g, ' ').slice(0, 480);
+const inPaperFolder = (root: Root, paper: string) => root.kind !== 'paste' && (root.path === path.dirname(paper) || root.path.startsWith(path.join(path.dirname(paper), path.sep)));
 const tool = (name: string, description: string, properties: Record<string, unknown>, required: string[] = []) => ({ type: 'function' as const, name, description, inputSchema: { type: 'object', properties, required, additionalProperties: false } });
 const string = { type: 'string' }, integer = { type: 'integer', minimum: 0 };
 export const referenceTools = [
@@ -37,35 +39,32 @@ export class ReferenceService {
   readonly directory: string;
   readonly attachments: AttachmentService;
   constructor(projects: ProjectService, directory: string, attachments: AttachmentService) { this.projects = projects; this.directory = directory; this.attachments = attachments; }
-  private paper(id: string) { return this.projects.get(id).path; }
   private async home() { await fs.mkdir(this.directory, { recursive: true, mode: 0o700 }); if ((await fs.lstat(this.directory)).isSymbolicLink()) throw new Error('Reference storage must be a regular directory.'); return this.directory; }
-  private async filename(paper: string) { return path.join(await this.home(), digest(paper) + '.json'); }
-  private async load(paper: string) {
+  private async filename(owner: string) { return path.join(await this.home(), digest(owner) + '.json'); }
+  private async load(owner: string) {
     try {
-      const value = storeSchema.parse(await readJSON(await this.filename(paper), 200000));
-      if (value.paper !== paper) throw new Error('Reference settings belong to another paper.');
+      const value = storeSchema.parse(await readJSON(await this.filename(owner), 200000));
+      if (value.paper !== owner) throw new Error('Reference settings belong to another paper.');
       if (new Set(value.roots.map(r => r.id)).size !== value.roots.length) throw new Error('Duplicate reference settings.');
       return value;
-    } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { version: 1 as const, paper, roots: [] as Root[], projectFolderEnabled: true }; throw new Error('Saved reference folders could not be read. The file is preserved; paper Save is unaffected.'); }
+    } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { version: 1 as const, paper: owner, roots: [] as Root[], projectFolderEnabled: true }; throw new Error('Saved reference folders could not be read. The file is preserved; paper Save is unaffected.'); }
   }
-  private async projectRoot(paper: string): Promise<Root> {
-    const folder = path.dirname(paper), stat = await fs.lstat(folder);
-    const root: Root = { id: randomUUID(), name: nameOf(folder), path: folder, kind: 'folder', enabled: true, dev: stat.dev, ino: stat.ino };
-    await this.valid(root);
-    return root;
+  private async projectRoot(id: string): Promise<Root> {
+    const { path: folder, dev, ino } = await this.projects.assertDirectory(id);
+    return { id: randomUUID(), name: nameOf(folder), path: folder, kind: 'folder', enabled: true, dev, ino };
   }
-  private async valid(root: Root, paper?: string) {
-    if (root.kind === 'paste' && (!paper || root.path !== path.join(await this.home(), digest(paper) + '-' + root.id + '.txt'))) throw new Error('Pasted context belongs to another paper.');
+  private async valid(root: Root, owner: string) {
+    if (root.kind === 'paste' && root.path !== path.join(await this.home(), digest(owner) + '-' + root.id + '.txt')) throw new Error('Pasted context belongs to another paper.');
     if (!path.isAbsolute(root.path) || path.normalize(root.path) !== root.path || await fs.realpath(root.path) !== root.path) throw new Error('Reference location changed.');
     const stat = await fs.lstat(root.path);
     if (stat.isSymbolicLink() || (root.kind === 'folder' ? !stat.isDirectory() || stat.dev !== root.dev || stat.ino !== root.ino : !stat.isFile())) throw new Error('Reference location changed.');
   }
   async state(id: string): Promise<ReferenceState> {
-    const paper = this.paper(id), name = nameOf(path.dirname(paper));
+    const paper = this.projects.get(id).path, name = nameOf(path.dirname(paper));
     try {
-      const saved = await this.load(paper);
-      let available = true; try { await this.projectRoot(paper); } catch { available = false; }
-      const roots = await Promise.all(saved.roots.map(async r => { let available = true; try { await this.valid(r, saved.paper); } catch { available = false; } return { id: r.id, name: r.name, kind: r.kind, enabled: r.enabled, available, ...(r.kind === 'paste' ? { bytes: r.bytes, createdAt: r.createdAt } : {}) }; }));
+      const saved = await this.load(this.projects.contextOwner(id));
+      let available = true; try { await this.projectRoot(id); } catch { available = false; }
+      const roots = await Promise.all(saved.roots.map(async r => { let readable = available || !inPaperFolder(r, paper); if (readable) try { await this.valid(r, saved.paper); } catch { readable = false; } return { id: r.id, name: r.name, kind: r.kind, enabled: r.enabled, available: readable, ...(r.kind === 'paste' ? { bytes: r.bytes, createdAt: r.createdAt } : {}) }; }));
       return { roots, projectFolder: { name, enabled: saved.projectFolderEnabled, available }, notices: [...(roots.some(r => !r.available) ? ['A saved reference is unavailable or its location changed. Reattach it when needed; paper Save is unaffected.'] : []), ...(!available ? ['The paper folder is unavailable. The current draft remains readable.'] : [])] };
     } catch (error) { return { roots: [], projectFolder: { name, enabled: false, available: false }, notices: [(error as Error).message] }; }
   }
@@ -73,21 +72,21 @@ export class ReferenceService {
     return this.updateStore(id, async saved => ({ ...saved, roots: await change(saved.roots) }), recover);
   }
   private async updateStore(id: string, change: (saved: ReferenceStore) => Promise<ReferenceStore> | ReferenceStore, recover?: (error: unknown) => Promise<string>) {
-    const paper = this.paper(id), previous = this.locks.get(paper) ?? Promise.resolve();
+    const owner = this.projects.contextOwner(id), previous = this.locks.get(owner) ?? Promise.resolve();
     // Revoke pending reads immediately, including operations waiting behind a write.
-    this.revisions.set(paper, (this.revisions.get(paper) ?? 0) + 1);
+    this.revisions.set(owner, (this.revisions.get(owner) ?? 0) + 1);
     let notice = '';
     // Reserve the queue before yielding, so simultaneous writes cannot both
     // load and overwrite the same registry revision.
     const task = previous.catch(() => {}).then(async () => {
-      await Promise.all([...this.sessions].filter(s => s.paper === paper).map(s => s.cancel()));
+      await Promise.all([...this.sessions].filter(s => s.owner === owner).map(s => s.cancel()));
       try {
-        const saved = await this.load(paper), next = storeSchema.parse(await change(saved));
-        await writeJSON(await this.filename(paper), next, 200000);
+        const saved = await this.load(owner), next = storeSchema.parse(await change(saved));
+        await writeJSON(await this.filename(owner), next, 200000);
       } catch (error) { if (!recover) throw error; notice = await recover(error); }
     });
-    this.locks.set(paper, task);
-    try { await task; } finally { if (this.locks.get(paper) === task) this.locks.delete(paper); }
+    this.locks.set(owner, task);
+    try { await task; } finally { if (this.locks.get(owner) === task) this.locks.delete(owner); }
     const state = await this.state(id); if (notice) state.notices.push(notice); return state;
   }
   setProjectFolder(id: string, enabled: boolean) {
@@ -119,7 +118,7 @@ export class ReferenceService {
   async paste(id: string, raw: PastedContext) {
     const input = pastedContextSchema.parse(raw), bytes = Buffer.from(input.text, 'utf8');
     if (bytes.length > PASTED_CONTEXT_BYTES || bytes.toString('utf8') !== input.text) throw new Error('Pasted context must be valid Unicode text of at most 2 MB. Nothing was saved or sent.');
-    const paper = this.paper(id), rootId = randomUUID(), file = path.join(await this.home(), digest(paper) + '-' + rootId + '.txt');
+    const owner = this.projects.contextOwner(id), rootId = randomUUID(), file = path.join(await this.home(), digest(owner) + '-' + rootId + '.txt');
     return this.update(id, async roots => {
       if (roots.length >= limits.roots) throw new Error('Keep at most 12 reference locations or pasted documents per paper.');
       await atomicWrite(file, bytes);
@@ -130,7 +129,7 @@ export class ReferenceService {
       // Reconcile while this write still owns the queue; never remove a payload
       // that the registry already committed, or an unrelated/changed file.
       let roots: Root[];
-      try { roots = (await this.load(paper)).roots; }
+      try { roots = (await this.load(owner)).roots; }
       catch { throw new Error(`Context storage could not be checked. A local copy may remain at ${file}. Your draft is kept.`, { cause: error }); }
       const registered = roots.find(root => root.id === rootId);
       try {
@@ -148,10 +147,10 @@ export class ReferenceService {
     });
   }
   async inspectPaste(id: string, rootId: string) {
-    const paper = this.paper(id); await this.locks.get(paper);
-    const root = (await this.load(paper)).roots.find(r => r.id === rootId && r.kind === 'paste');
+    const owner = this.projects.contextOwner(id); await this.locks.get(owner);
+    const root = (await this.load(owner)).roots.find(r => r.id === rootId && r.kind === 'paste');
     if (!root) throw new Error('This pasted context is no longer attached to this paper.');
-    await this.valid(root, paper);
+    await this.valid(root, owner);
     const bytes = await readRegularFile(root.path, PASTED_CONTEXT_BYTES);
     if (digest(bytes) !== root.hash) throw new Error('This saved context changed outside the editor; the file is preserved.');
     return { name: root.name, text: new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes) };
@@ -171,27 +170,30 @@ export class ReferenceService {
       return enabled === null ? roots.filter(r => r.id !== rootId) : roots.map(r => r.id === rootId ? { ...r, enabled } : r);
     });
     if (removed) {
-      try { await this.valid(removed, this.paper(id)); await fs.rm(removed.path, { force: true }); }
+      try { await this.valid(removed, this.projects.contextOwner(id)); await fs.rm(removed.path, { force: true }); }
       catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') state.notices.push('Context was detached, but its saved file could not be removed. It is preserved in the local references folder.'); }
     }
     return state;
   }
   async begin(id: string, text: string, kind: 'review' | 'reply', progress: (message: string) => void, includeReferences = true): Promise<ReferenceSession> {
-    const paper = this.paper(id);
-    await this.locks.get(paper);
-    const revision = this.revisions.get(paper) ?? 0;
+    const paper = this.projects.get(id).path, owner = this.projects.contextOwner(id);
+    await this.locks.get(owner);
+    const revision = this.revisions.get(owner) ?? 0;
     let roots: Root[] = [], notices: string[] = [];
     let projectFolderEnabled = false;
-    try { const saved = await this.load(paper); roots = includeReferences ? saved.roots.filter(r => r.enabled) : []; projectFolderEnabled = includeReferences && saved.projectFolderEnabled; }
+    try { const saved = await this.load(owner); roots = includeReferences ? saved.roots.filter(r => r.enabled) : []; projectFolderEnabled = includeReferences && saved.projectFolderEnabled; }
     catch (error) { notices = [(error as Error).message]; }
-    if (projectFolderEnabled) {
-      try { const folder = await this.projectRoot(paper); if (!roots.some(r => r.path === folder.path)) roots.unshift(folder); }
-      catch { notices.push('The paper folder is unavailable. The current draft remains readable.'); }
+    if (projectFolderEnabled || roots.some(root => inPaperFolder(root, paper))) {
+      try { const folder = await this.projectRoot(id); if (projectFolderEnabled && !roots.some(r => r.path === folder.path)) roots.unshift(folder); }
+      catch {
+        projectFolderEnabled = false; roots = roots.filter(root => !inPaperFolder(root, paper));
+        notices.push('The paper folder is unavailable. Use Locate paper… to reopen it. The current draft remains readable.');
+      }
     }
     const available: Root[] = [];
     const pasted = new Map<string, string>();
     for (const root of roots) { try {
-      await this.valid(root, paper);
+      await this.valid(root, owner);
       if (root.kind === 'paste') {
         const bytes = await readRegularFile(root.path, PASTED_CONTEXT_BYTES);
         if (digest(bytes) !== root.hash) throw new Error('Pasted context changed.');
@@ -201,44 +203,50 @@ export class ReferenceService {
     } catch { notices.push(`${root.name}: unavailable or changed; inspect or reattach it. This reference will not be read.`); } }
     roots = available;
     const valid = async () => {
-      if ((this.revisions.get(paper) ?? 0) !== revision) throw new Error('Reference access changed during this request.');
-      for (const root of roots) if (root.kind !== 'paste') await this.valid(root, paper);
+      this.projects.get(id);
+      if ((this.revisions.get(owner) ?? 0) !== revision) throw new Error('Reference access changed during this request.');
+      if (roots.some(root => inPaperFolder(root, paper))) await this.projects.assertDirectory(id);
+      for (const root of roots) if (root.kind !== 'paste') await this.valid(root, owner);
     };
-    const session = new ReferenceSession(paper, text, kind, roots, notices, this.attachments.forkReader(), valid, progress, pasted, projectFolderEnabled);
+    const session = new ReferenceSession(owner, text, kind, roots, notices, this.attachments.forkReader(), valid, progress, pasted, projectFolderEnabled);
     this.sessions.add(session);
     return session;
   }
   async finish(session: ReferenceSession, complete: boolean) {
     await session.cancel(); this.sessions.delete(session);
     const receipt = sourcesReceiptSchema.parse(session.receipt(complete));
-    const previous = this.recent.get(session.paper) ?? [];
-    this.recent.set(session.paper, [receipt, ...previous].slice(0, limits.receipts));
+    const owner = session.owner, previous = this.recent.get(owner) ?? [];
+    this.recent.set(owner, [receipt, ...previous].slice(0, limits.receipts));
     const save = this.receiptWrites.catch(() => {}).then(async () => {
-      const file = path.join(await this.home(), digest(session.paper) + '-sources.json');
+      const file = path.join(await this.home(), digest(owner) + '-sources.json');
       let old: SourcesReceipt[] = [];
       try { old = z.array(sourcesReceiptSchema).max(limits.receipts).parse(await readJSON(file, 8_000_000)); }
       catch (e) { if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw new Error('Saved source-use history could not be read; the original is preserved.'); }
       await writeJSON(file, [receipt, ...old.filter(r => r.id !== receipt.id)].slice(0, limits.receipts), 8_000_000);
     });
     this.receiptWrites = save;
-    try { await save; } catch { this.historyNotices.set(session.paper, ['The latest Sources used record is available in this session but could not be saved. Paper and completed comments are unaffected.']); }
+    try { await save; } catch { this.historyNotices.set(owner, ['The latest Sources used record is available in this session but could not be saved. Paper and completed comments are unaffected.']); }
   }
   async history(id: string): Promise<SourcesHistory> {
-    const paper = this.paper(id), notices = [...(this.historyNotices.get(paper) ?? [])];
+    const owner = this.projects.contextOwner(id), notices = [...(this.historyNotices.get(owner) ?? [])];
     let stored: SourcesReceipt[] = [];
-    try { stored = z.array(sourcesReceiptSchema).max(limits.receipts).parse(await readJSON(path.join(await this.home(), digest(paper) + '-sources.json'), 8_000_000)); }
+    try { stored = z.array(sourcesReceiptSchema).max(limits.receipts).parse(await readJSON(path.join(await this.home(), digest(owner) + '-sources.json'), 8_000_000)); }
     catch (e) { if ((e as NodeJS.ErrnoException).code !== 'ENOENT') notices.push('Earlier source-use records could not be read; the file is preserved.'); }
-    const items = [...(this.recent.get(paper) ?? []), ...stored];
+    const items = [...(this.recent.get(owner) ?? []), ...stored];
     return { items: items.filter((r, i) => items.findIndex(x => x.id === r.id) === i).slice(0, limits.receipts), notices };
   }
   async stop() { await Promise.all([...this.sessions].map(s => s.cancel())); }
   async settle() { await Promise.all([...this.locks.values(), this.receiptWrites]); }
-  forgetCached(paper: string) { this.recent.delete(paper); this.historyNotices.delete(paper); this.revisions.delete(paper); this.locks.delete(paper); }
+  forgetCached(paper: string) {
+    for (const cache of [this.recent, this.historyNotices, this.revisions, this.locks]) {
+      for (const owner of cache.keys()) if (contextPaperPath(owner) === paper) cache.delete(owner);
+    }
+  }
   async files(id: string) {
-    const paper = this.paper(id), saved = await this.load(paper);
-    const items = [{ path: await this.filename(paper), name: 'Reference choices' }, { path: path.join(await this.home(), digest(paper) + '-sources.json'), name: 'Sources used' }];
+    const owner = this.projects.contextOwner(id), saved = await this.load(owner);
+    const items = [{ path: await this.filename(owner), name: 'Reference choices' }, { path: path.join(await this.home(), digest(owner) + '-sources.json'), name: 'Sources used' }];
     for (const root of saved.roots) {
-      try { await this.valid(root, paper); items.push({ path: root.path, name: root.name + (root.enabled ? '' : ' · disabled') }); } catch { /* Missing items are disclosed by Context. */ }
+      try { await this.valid(root, owner); items.push({ path: root.path, name: root.name + (root.enabled ? '' : ' · disabled') }); } catch { /* Missing items are disclosed by Context. */ }
     }
     return items;
   }
@@ -261,6 +269,7 @@ export class ReferenceSession implements CodexReader {
   readonly id = randomUUID();
   readonly createdAt = new Date().toISOString();
   readonly paper: string;
+  readonly owner: string;
   private text: string;
   private kind: 'review' | 'reply';
   private roots: Root[];
@@ -271,7 +280,7 @@ export class ReferenceSession implements CodexReader {
   private projectFolderEnabled: boolean;
   private documents = new Map<string, ContextDocument>();
   private includeDraft = true;
-  constructor(paper: string, text: string, kind: 'review' | 'reply', roots: Root[], notices: string[], reader: AttachmentService | undefined, validate: () => Promise<void>, progress: (message: string) => void, pasted = new Map<string, string>(), projectFolderEnabled = false) { this.paper = paper; this.text = text; this.kind = kind; this.roots = roots; this.reader = reader; this.validate = validate; this.progress = progress; this.notices = [...notices]; this.pasted = pasted; this.projectFolderEnabled = projectFolderEnabled; }
+  constructor(owner: string, text: string, kind: 'review' | 'reply', roots: Root[], notices: string[], reader: AttachmentService | undefined, validate: () => Promise<void>, progress: (message: string) => void, pasted = new Map<string, string>(), projectFolderEnabled = false) { this.owner = owner; this.paper = contextPaperPath(owner); this.text = text; this.kind = kind; this.roots = roots; this.reader = reader; this.validate = validate; this.progress = progress; this.notices = [...notices]; this.pasted = pasted; this.projectFolderEnabled = projectFolderEnabled; }
   addDocuments(documents: readonly ContextDocument[]) {
     if (this.calls) throw new Error('Context documents are fixed before reading starts.');
     for (const document of documents) {

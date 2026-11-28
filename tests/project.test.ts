@@ -142,7 +142,10 @@ test('conflicting unsaved recovery is retained instead of replacing the external
   const f = await fixture(); await f.service.persist({ projectId: f.project.id, text: 'Unsaved old work', review: f.project.review });
   await fs.writeFile(f.file, 'External version');
   const p = await f.service.open(f.file); assert.equal(p.text, 'External version'); assert.equal(p.recovered, false);
+  const session = path.join(documentStatePath(f.file), 'recovery/session.json'), before = await fs.readFile(session);
   await f.service.persist({ projectId: p.id, text: p.text, review: p.review });
+  assert.deepEqual(await fs.readFile(session), before);
+  await f.service.persist({ projectId: p.id, text: p.text + '\nNew edit', review: p.review });
   const names = await fs.readdir(path.join(documentStatePath(f.file), 'recovery'));
   const archive = names.find(n => n.startsWith('conflict-'))!;
   assert(archive); assert((await fs.readFile(path.join(documentStatePath(f.file), 'recovery', archive), 'utf8')).includes('Unsaved old work'));
@@ -169,7 +172,7 @@ test('a symlinked review directory cannot redirect writes', async () => {
   const f = await fixture(), target = path.join(f.root, 'elsewhere'); await fs.mkdir(target);
   await fs.rename(path.join(f.paper, '.modern-editor'), path.join(f.paper, 'kept-state'));
   await fs.symlink(target, path.join(f.paper, '.modern-editor'));
-  await assert.rejects(f.service.persist({ projectId: f.project.id, text: f.project.text, review: f.project.review }), /regular directory/);
+  await assert.rejects(f.service.persist({ projectId: f.project.id, text: 'Changed draft', review: f.project.review }), /regular directory/);
   assert.deepEqual(await fs.readdir(target), []);
 });
 test('malformed review JSON does not overwrite a paper or the malformed data', async () => {

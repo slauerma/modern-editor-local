@@ -4,7 +4,8 @@ import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { digest, privateDirectory, readJSON, writeJSON } from './files.ts';
 import type { ProjectService } from './project-service.ts';
-import type { CodexConversation } from './codex-client.ts';
+import { bindReviewThread } from './review-thread-owners.ts';
+import { ReviewReconnectRequired, type CodexConversation } from './codex-client.ts';
 import type { CodexReader } from './reference-service.ts';
 import { tokenUsageSchema, type TokenUsage } from '../shared/usage.ts';
 import { readableExchange, type ReviewMode, type ReviewConversationInfo, type ReviewConversationState, type ReviewTurnInfo } from '../shared/review-conversation.ts';
@@ -13,14 +14,14 @@ import { quotedText } from '../shared/context-documents.ts';
 const uuid = z.string().uuid();
 const entrySchema = z.object({ id: uuid, createdAt: z.string().datetime(), kind: z.enum(['review', 'discussion', 'paper-chat']), instruction: z.string().max(160), sourceHash: z.string().regex(/^[a-f0-9]{64}$/), status: z.enum(['pending', 'complete', 'failed', 'stopped']) }).strict();
 const metaSchema = z.object({ version: z.literal(1), owner: z.string(), id: uuid, label: z.string().max(160), createdAt: z.string().datetime(), updatedAt: z.string().datetime(),
-  threadId: z.string().min(1).max(200).nullable(), tokens: tokenUsageSchema.nullable(), requests: z.number().int().nonnegative(), nextSequence: z.number().int().nonnegative(), entries: z.array(entrySchema).max(1000) }).strict();
+  threadId: z.string().min(1).max(200).nullable(), threadStore: z.literal('me').optional(), reconnectRequired: z.boolean().optional(), previousThreads: z.array(z.object({ id: z.string().min(1).max(200), store: z.enum(['legacy', 'me']), disconnectedAt: z.string().datetime() }).strict()).max(1000).optional(), tokens: tokenUsageSchema.nullable(), requests: z.number().int().nonnegative(), nextSequence: z.number().int().nonnegative(), entries: z.array(entrySchema).max(1000) }).strict();
 type Meta = z.infer<typeof metaSchema>;
 const turnSchema = z.object({ id: uuid, createdAt: z.string().datetime(), kind: z.enum(['review', 'discussion', 'paper-chat']), instruction: z.string().max(10000),
   sourceHash: z.string().regex(/^[a-f0-9]{64}$/), status: z.enum(['pending', 'complete', 'failed', 'stopped']), sequence: z.number().int().nonnegative(), originRequestId: uuid.optional(),
   prompt: z.string().max(2_000_000), response: z.unknown().optional(), error: z.string().max(4000).optional() }).strict();
 type Turn = z.infer<typeof turnSchema>;
 type Request = Pick<Turn, 'kind' | 'instruction' | 'sourceHash' | 'originRequestId'>;
-const info = (m: Meta): ReviewConversationInfo => ({ id: m.id, label: m.label, createdAt: m.createdAt, updatedAt: m.updatedAt, requests: m.requests, hasThread: !!m.threadId });
+const info = (m: Meta): ReviewConversationInfo => ({ id: m.id, label: m.label, createdAt: m.createdAt, updatedAt: m.updatedAt, requests: m.requests, hasThread: !!m.threadId, needsReconnect: !!m.threadId && (m.threadStore !== 'me' || !!m.reconnectRequired) });
 const publicTurn = ({ id, createdAt, kind, instruction, sourceHash, status }: Turn): ReviewTurnInfo => ({ id, createdAt, kind, instruction, sourceHash, status });
 const historyArgs = z.object({ query: z.string().max(200).optional(), requestId: uuid.optional(), offset: z.number().int().min(0).max(2_000_000).optional() }).strict();
 const historyTool = { type: 'function' as const, name: 'review_history', description: 'Read navigable Markdown views of saved review history. Without requestId, open review-history.md (newest first); query searches questions/replies and offset pages entries. With requestId, read review-<requestId>.md; offset pages its text. Follow nextOffset. Includes review, discussion and Side Chat exchanges in this active conversation only. Old quotations are historical, not the current draft. No log maintenance is needed.', inputSchema: { type: 'object', properties: { query: { type: 'string' }, requestId: { type: 'string' }, offset: { type: 'integer', minimum: 0 } }, required: [], additionalProperties: false } };
@@ -57,7 +58,7 @@ export class ReviewConversations {
     this.writes = task;
     return task;
   }
-  private owner(projectId: string) { return this.projects.get(projectId).path; }
+  private owner(projectId: string) { return this.projects.contextOwner(projectId); }
   private async home(projectId: string) {
     await fs.mkdir(path.dirname(this.directory), { recursive: true, mode: 0o700 });
     await privateDirectory(path.dirname(this.directory), path.basename(this.directory));
@@ -65,7 +66,9 @@ export class ReviewConversations {
   }
   private async folder(projectId: string, id: string) { return privateDirectory(await this.home(projectId), uuid.parse(id)); }
   private async load(projectId: string, id: string) {
-    const meta = metaSchema.parse(await readJSON(path.join(await this.folder(projectId, id), 'conversation.json'), 1_000_000));
+    const folder = path.join(await this.home(projectId), uuid.parse(id));
+    if (!(await fs.lstat(folder)).isDirectory()) throw new Error('The saved conversation directory cannot be verified.');
+    const meta = metaSchema.parse(await readJSON(path.join(folder, 'conversation.json'), 1_000_000));
     if (meta.owner !== this.owner(projectId) || meta.id !== id) throw new Error('The review conversation belongs to another paper.');
     return meta;
   }
@@ -76,7 +79,50 @@ export class ReviewConversations {
     try { return await this.load(projectId, id); }
     catch { throw new Error('The saved review conversation cannot be read. It was preserved. Choose Fresh review to start another.'); }
   }
+  private async choose(projectId: string, mode: ReviewMode, instruction: string) {
+    const active = mode === 'continue' ? await this.active(projectId) : null;
+    if (active) return active;
+    const now = new Date().toISOString();
+    const meta: Meta = { version: 1, owner: this.owner(projectId), id: randomUUID(), label: instruction.replace(/\s+/g, ' ').slice(0, 160) || 'Paper review', createdAt: now, updatedAt: now, threadId: null, threadStore: 'me', tokens: null, requests: 0, nextSequence: 0, entries: [] };
+    await this.save(projectId, meta);
+    return meta;
+  }
+  private async activate(projectId: string, id: string) {
+    const pointer = path.join(await this.home(projectId), 'active.json');
+    try {
+      if (z.object({ id: uuid }).strict().parse(await readJSON(pointer, 1000)).id === id) return;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+        // Preserve even malformed pointer bytes before an explicit Fresh or Resume replaces them.
+        await fs.link(pointer, path.join(path.dirname(pointer), `active-unreadable-${randomUUID()}.json`));
+      }
+    }
+    await writeJSON(pointer, { id }, 1000);
+  }
+  prepareSections(projectId: string, mode: ReviewMode, instruction: string) {
+    return this.update(async () => (await this.choose(projectId, mode, instruction)).id);
+  }
+  async sectionOwner(projectId: string, id: string) {
+    try { return await this.load(projectId, id); }
+    catch { throw new Error('The saved section conversation cannot be verified for this paper. Choose Start fresh review of saved draft in Review.'); }
+  }
   private async save(projectId: string, meta: Meta) { await writeJSON(path.join(await this.folder(projectId, meta.id), 'conversation.json'), metaSchema.parse(meta), 1_000_000); }
+  async reconnect(projectId: string) {
+    const owner = this.owner(projectId);
+    if (this.busy.has(owner)) throw new Error('Finish or stop the current review before reconnecting.');
+    // Take the same reservation as run(), including while its first disk read is pending.
+    this.busy.add(owner);
+    try {
+      await this.update(async () => {
+        const meta = await this.active(projectId);
+        if (!meta) throw new Error('There is no review conversation to reconnect. Start a review first.');
+        if (!meta.threadId) return;
+        await this.save(projectId, { ...meta, threadId: null, threadStore: 'me', tokens: null, reconnectRequired: false,
+          previousThreads: [...(meta.previousThreads ?? []), { id: meta.threadId, store: meta.threadStore ?? 'legacy', disconnectedAt: new Date().toISOString() }] });
+      });
+      return this.state(projectId);
+    } finally { this.busy.delete(owner); }
+  }
   async current(projectId: string) { const m = await this.active(projectId); return m ? info(m) : null; }
   async state(projectId: string): Promise<ReviewConversationState> {
     const active = await this.active(projectId), home = await this.home(projectId), conversations: ReviewConversationInfo[] = [];
@@ -131,11 +177,10 @@ export class ReviewConversations {
       return result;
     } };
   }
-  // Side Chat keeps its own conversation. A completed paper exchange becomes
-  // a note in the active review, so the next review can incorporate it.
-  async addPaperChat(projectId: string, request: Request, response: unknown) {
+  // A Fresh review can start while Side Chat is answering. Keep the note with the original conversation.
+  async addPaperChat(projectId: string, conversationId: string, request: Request, response: unknown) {
     return this.update(async () => {
-      const meta = await this.active(projectId); if (!meta) return;
+      const meta = await this.load(projectId, conversationId);
       if (meta.entries.length >= 1000) throw new Error('The review conversation is full. Start a fresh review.');
       const now = new Date().toISOString(), turn = turnSchema.parse({ ...request, id: randomUUID(), createdAt: now, status: 'complete', sequence: meta.nextSequence, prompt: '', response });
       await writeJSON(path.join(await this.folder(projectId, meta.id), `turn-${turn.id}.json`), turn);
@@ -147,19 +192,15 @@ export class ReviewConversations {
     const selected = await Promise.all(notes.slice(-6).map(t => this.turn(projectId, conversationId, t.id)));
     return { total: notes.length, included: selected.length, items: selected.map(t => ({ id: t.id, question: t.instruction.slice(0, 2000), answer: JSON.stringify(t.response).slice(0, 3000), sourceHash: t.sourceHash })) };
   }
-  async run<T>(projectId: string, mode: ReviewMode, request: Request, action: (session: { context: object; options: CodexConversation; reader(base?: CodexReader): CodexReader; prompt(text: string): Promise<void> }) => Promise<T>, stopped: () => boolean = () => false): Promise<T> {
+  async run<T>(projectId: string, mode: ReviewMode, request: Request, action: (session: { context: object; options: CodexConversation; reader(base?: CodexReader): CodexReader; prompt(text: string): Promise<void> }) => Promise<T>, stopped: () => boolean = () => false, sectionConversationId?: string): Promise<T> {
     const owner = this.owner(projectId); if (this.busy.has(owner)) throw new Error('Finish the current review request first.');
     this.busy.add(owner);
     let meta: Meta | null = null, turn: Turn | undefined, total: TokenUsage | null = null;
     try {
       const opening = await this.update(async () => {
-        let meta = mode === 'fresh' ? null : await this.active(projectId);
-        if (!meta) {
-          const now = new Date().toISOString();
-          meta = { version: 1, owner, id: randomUUID(), label: request.instruction.replace(/\s+/g, ' ').slice(0, 160) || 'Paper review', createdAt: now, updatedAt: now, threadId: null, tokens: null, requests: 0, nextSequence: 0, entries: [] };
-          await this.save(projectId, meta);
-          await writeJSON(path.join(await this.home(projectId), 'active.json'), { id: meta.id }, 1000);
-        }
+        let meta = sectionConversationId ? await this.sectionOwner(projectId, sectionConversationId) : await this.choose(projectId, mode, request.instruction);
+        await this.activate(projectId, meta.id);
+        if (info(meta).needsReconnect) throw new ReviewReconnectRequired();
         if (meta.nextSequence >= 1000) throw new Error('This conversation has reached 1,000 exchanges. Choose Fresh review; saved history is kept.');
         const turn = turnSchema.parse({ ...request, id: randomUUID(), createdAt: new Date().toISOString(), sequence: meta.nextSequence, status: 'pending', prompt: '' });
         await writeJSON(path.join(await this.folder(projectId, meta.id), `turn-${turn.id}.json`), turn);
@@ -170,20 +211,26 @@ export class ReviewConversations {
       });
       meta = opening.meta; turn = opening.turn; total = meta.tokens;
       const id = meta.id;
+      if (meta.threadId) await bindReviewThread(this.directory, meta.threadId, owner, true);
       const response = await action({
-        context: { id, mode: meta.threadId ? 'continue' : 'fresh', currentDraftHash: request.sourceHash,
-          history: { name: 'review-history.md', tool: 'review_history', instructions: 'Open with {} or search with query. Read an exchange by requestId. Includes earlier reviews, discussions and Side Chat notes in this conversation. Consult when relevant; current instructions and decisions remain authoritative.' } },
+        context: { id, mode: meta.threadId || meta.requests > 1 ? 'continue' : 'fresh', reconnected: !meta.threadId && meta.requests > 1, currentDraftHash: request.sourceHash,
+          history: { name: 'review-history.md', tool: 'review_history', instructions: (!meta.threadId && meta.requests > 1 ? 'The Codex session was reconnected. Read this history index and relevant earlier exchanges before continuing; do not assume prior context is already loaded. ' : '') + 'Open with {} or search with query. Read an exchange by requestId. Includes earlier reviews, discussions and Side Chat notes in this conversation. Consult when relevant; current instructions and decisions remain authoritative.' } },
         // Invalidate the saved usage baseline before sending a turn. If the
         // process stops or no usage arrives, the next request reports unknown
         // usage rather than counting this turn a second time.
         options: { threadId: meta.threadId, tokens: meta.tokens, onThread: async threadId => {
+          await bindReviewThread(this.directory, threadId, owner, false);
           total = null;
-          await this.update(async () => { const latest = await this.load(projectId, id); await this.save(projectId, { ...latest, threadId, tokens: null }); });
+          await this.update(async () => { const latest = await this.load(projectId, id); await this.save(projectId, { ...latest, threadId, threadStore: 'me', reconnectRequired: false, tokens: null }); });
         }, onUsage: tokens => { total = tokens; } },
         reader: base => this.reader(projectId, id, base), prompt: async text => { turn!.prompt = text; await writeJSON(path.join(await this.folder(projectId, id), `turn-${turn!.id}.json`), turn); }
       });
       turn = { ...turn, status: 'complete', response }; return response;
     } catch (error) {
+      if (meta && error instanceof ReviewReconnectRequired) {
+        const id = meta.id;
+        await this.update(async () => { const latest = await this.load(projectId, id); await this.save(projectId, { ...latest, reconnectRequired: true }); });
+      }
       if (turn) turn = { ...turn, status: stopped() ? 'stopped' : 'failed', error: (error instanceof Error ? error.message : String(error)).slice(0, 4000) };
       throw error;
     } finally {

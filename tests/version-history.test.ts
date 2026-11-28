@@ -13,6 +13,34 @@ async function fixture(source = '\uFEFFfirst\r\nline\r\n', write = atomicWrite, 
   const service=new ProjectService(path.join(root,'runtime'),write), p=await service.open(file);
   return { root,file,service,p, save:(text:string)=>service.save({projectId:p.id,text,review:p.review}) };
 }
+test('different windows sharing a history budget serialize pruning with an in-progress Save', async t => {
+  let reached!: () => void, release!: () => void, pause = false;
+  const checkpoint = new Promise<void>(resolve => { reached = resolve; });
+  const resume = new Promise<void>(resolve => { release = resolve; });
+  const item = (letter: string) => letter.repeat(400000);
+  const f = await fixture(item('A'), async (file, data, before) => {
+    if (pause && file.endsWith('/save-checkpoints.json')) { pause = false; reached(); await resume; }
+    await atomicWrite(file, data, before);
+  });
+  t.after(() => fs.rm(f.root, { recursive: true, force: true }));
+  for (const letter of ['B','C','D','E']) await f.save(item(letter));
+  const sibling = path.join(f.root, 'notes.txt');
+  await fs.writeFile(sibling, 'Second paper');
+  const second = new ProjectService(path.join(f.root, 'runtime')), paper = await second.open(sibling);
+  let inspect = false;
+  const locate = second.location.bind(second);
+  second.location = id => { inspect = true; return locate(id); };
+  pause = true;
+  const saving = f.save(item('B'));
+  await checkpoint;
+  const budget = second.setHistoryBudget(paper.id, 1000000);
+  try { await new Promise(resolve => setImmediate(resolve)); assert.equal(inspect, false); }
+  finally { release(); await Promise.all([saving, budget]); }
+  assert(inspect);
+  const history = await f.service.versionHistory(f.p.id);
+  assert(history.versions.find(version => version.id === digest(item('B')))?.protectedReason);
+  assert.equal(await fs.readFile(f.file, 'utf8'), item('B'));
+});
 test('Text mode history lists and compares exact saved versions without blocking sibling LaTeX history', async () => {
   const f = await fixture('\uFEFFOriginal\r\ntext\r\n', atomicWrite, 'report.txt');
   await f.save('Revised\ntext\n'); await f.save('Final\ntext\n');

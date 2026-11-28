@@ -1,3 +1,4 @@
+import { editorWindowProbe } from './editor-window-probe.mjs';
 // Native Electron / real-TeX comparison check. The only model response is controlled.
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -38,7 +39,7 @@ codex.client.run = async(prompt)=>{ comparisonProbe.reviewPrompts.push(JSON.pars
 globalThis.__comparisonProbe = comparisonProbe; globalThis.__comparisonProjects=projects;
 `;
 await build({ entryPoints: [path.join(appRoot, 'src/main/index.ts')], outfile: path.join(copy, 'dist/main.cjs'), bundle: true, platform: 'node', format: 'cjs', target: 'node22', external: ['electron'],
-  plugins: [{ name: 'comparison-probe', setup(b) { b.onLoad({ filter: /src\/main\/index\.ts$/ }, async a => ({ contents: await fs.readFile(a.path, 'utf8') + injection, loader: 'ts' })); } }] });
+  plugins: [editorWindowProbe(injection)] });
 const reader = await build({ stdin: { contents: "import {EditorView} from '@codemirror/view';import {undoDepth} from '@codemirror/commands';window.comparisonRead=()=>{let v=EditorView.findFromDOM(document.querySelector('.source-pane .cm-content'));return {text:v.state.doc.toString(),undo:undoDepth(v.state)};};window.comparisonWrite=text=>{let v=EditorView.findFromDOM(document.querySelector('.source-pane .cm-content'));v.dispatch({changes:{from:0,to:v.state.doc.length,insert:text}});};", resolveDir: appRoot }, bundle: true, write: false, format: 'iife', platform: 'browser' });
 const original = 'This sentence have a small mistake and otherwise reads well.';
 const before = String.raw`\documentclass{article}
@@ -104,7 +105,7 @@ try {
   if (await button('Dismiss notice').count()) await button('Dismiss notice').click();
   const reviewStart = await read();
   await button('Review with Codex').click();
-  const reviewDialog = page.getByRole('region', {name:'Request Codex review'}), localEdits = reviewDialog.getByLabel('Keep edits small');
+  const reviewDialog = page.getByRole('dialog', {name:'Request Codex review'}), localEdits = reviewDialog.getByLabel('Keep edits small');
   await button('More options').click(); assert(await localEdits.isChecked());
   for (const preset of ['literary','creative','academic']) {
     await reviewDialog.getByLabel('Review template',{exact:true}).selectOption(preset);
@@ -467,7 +468,7 @@ try {
   await poll(async()=>await fs.readFile(file,'utf8')===before,'save restored synthetic source');
   const state = await application.evaluate(() => globalThis.__comparisonProjects.current);
   if (!await button('Close project').isVisible()) await button('Actions ▾').click();
-  await button('Close project').click(); await button('Close and keep data').click(); await button('Open a LaTeX or text file').waitFor();
+  await button('Close project').click(); await button(/^Close (and keep data|with recovery copy)$/).click(); await button('Open a LaTeX or text file').waitFor();
   await button('Open a LaTeX or text file').click(); await page.locator('.source-pane .cm-content').waitFor();
   const workspace = await application.evaluate(() => globalThis.__comparisonProjects.current.workspace);
   assert(workspace.pdfBuildId); assert.equal(workspace.pdfBuildId,ordinaryId);
@@ -482,7 +483,7 @@ try {
   await fs.writeFile(batchFile,batchText);
   await fs.writeFile(path.join(paper,'.modern-editor/review.json'),JSON.stringify({schemaVersion:1,rootFile:'batch.tex',sourceHash:createHash('sha256').update(batchText).digest('hex'),activeId:'batch-0',updatedAt:new Date().toISOString(),comments:batchComments}));
   if (!await button('Close project').isVisible()) await button('Actions ▾').click();
-  await button('Close project').click(); await button('Close and keep data').click(); await button('Open a LaTeX or text file').waitFor();
+  await button('Close project').click(); await button(/^Close (and keep data|with recovery copy)$/).click(); await button('Open a LaTeX or text file').waitFor();
   await page.evaluate(reader.outputFiles[0].text);
   await application.evaluate((_,file)=>{globalThis.__comparisonProbe.file=file;},batchFile);
   const beforeRequest = await application.evaluate(()=>globalThis.__comparisonProbe.arrangements);

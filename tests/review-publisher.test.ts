@@ -11,6 +11,16 @@ import type { Comment } from '../src/shared/contracts.ts';
 const draft = 'Outside quotation. The proof are short. The result are useful.';
 const comment = (original = 'proof are', replacement = 'proof is') => ({ title: 'Agreement', explanation: 'Use singular agreement.', original, replacement, before: '', after: '', packages: [] });
 const payload = (...comments: unknown[]) => ({ comments });
+test('retrying an interrupted section identifies already published edits, including decisions made since the retry', async () => {
+  const run = randomUUID();
+  const batch = async (scope: string) => {
+    const publisher = new ReviewPublisher(draft, 19, draft.length, async () => {}, () => true, undefined, undefined, scope);
+    return publisher.finish(payload(comment()));
+  };
+  const [one] = await batch(run), [replayed] = await batch(run), [other] = await batch(randomUUID());
+  assert.equal(one.id, replayed.id); assert.notEqual(one.id, other.id);
+});
+
 test('complete batches persist before delivery returns, anchor to the frozen selection, and deduplicate the final answer', async () => {
   const saved: Comment[][] = [];
   const publisher = new ReviewPublisher(draft, 19, draft.length, async c => { saved.push(c); }, () => true);

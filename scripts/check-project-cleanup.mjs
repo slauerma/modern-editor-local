@@ -1,3 +1,4 @@
+import { editorWindowProbe } from './editor-window-probe.mjs';
 // Isolated Electron profile, synthetic papers, real IPC/persistence/cleanup.
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -18,11 +19,11 @@ await fs.cp(path.join(repo, 'dist'), path.join(copy, 'dist'), { recursive: true 
 await fs.symlink(path.join(repo, 'node_modules'), path.join(copy, 'node_modules'), 'dir');
 await fs.writeFile(path.join(copy, 'package.json'), JSON.stringify({ name: 'project-cleanup-check', version: '1.7.0', main: 'dist/main.cjs', private: true }));
 await build({ entryPoints: [path.join(repo, 'src/main/index.ts')], outfile: path.join(copy, 'dist/main.cjs'), bundle: true, platform: 'node', format: 'cjs', target: 'node22', external: ['electron'],
-  plugins: [{ name: 'cleanup-probe', setup(b) { b.onLoad({ filter: /src\/main\/index\.ts$/ }, async a => ({ contents: await fs.readFile(a.path, 'utf8') + `\ndialog.showOpenDialog=async()=>({canceled:false,filePaths:[${JSON.stringify(file)}]});
+  plugins: [editorWindowProbe(`\ndialog.showOpenDialog=async()=>({canceled:false,filePaths:[${JSON.stringify(file)}]});
 const cleanupProbe={current:()=>projects.current,locked:()=>cleanupLocked,holdPaste:false,releasePaste:null};
 const originalPaste=references.paste.bind(references);
 references.paste=async(...args)=>{if(cleanupProbe.holdPaste) await new Promise(resolve=>{cleanupProbe.releasePaste=resolve});return originalPaste(...args)};
-globalThis.__cleanupProbe=cleanupProbe;`, loader: 'ts' })); } }] });
+globalThis.__cleanupProbe=cleanupProbe;`)] });
 const draft = 'The proof are short.\n\nThe source and exported PDF must be preserved.';
 await fs.writeFile(file, draft); await fs.writeFile(path.join(paper, 'export.pdf'), 'Synthetic exported PDF');
 const home = path.join(paper, '.modern-editor', 'documents', createHash('sha256').update('main.txt').digest('hex'));
@@ -48,8 +49,14 @@ try {
   receipt.checks.push('Normal Close and keep data preserves comments and recovery; reopening restores the same source.');
   await button('Accept').click(); await poll(() => source().then(t => t.includes('proof is')), 'accepted change visible');
   await closeChoice(); assert(await button('Review files to clear…').isDisabled()); await shot('01-save-before-cleanup');
-  await button('Save draft').click(); await poll(() => button('Review files to clear…').isEnabled(), 'saved draft required');
+  await button('Close with recovery copy').click(); await button('Open a LaTeX or text file').waitFor();
+  assert.equal(await fs.readFile(file, 'utf8'), draft);
+  await button('Open a LaTeX or text file').click(); await poll(() => source().then(t => t.includes('proof is')), 'recovered draft');
+  await closeChoice(); await button('Save file and close').click(); await button('Open a LaTeX or text file').waitFor();
   const savedSource = await fs.readFile(file, 'utf8'); assert(savedSource.includes('proof is'));
+  await button('Open a LaTeX or text file').click(); await page.locator('.source-pane .cm-content').waitFor();
+  await closeChoice(); assert(await button('Review files to clear…').isEnabled());
+  receipt.checks.push('Closing with a recovery copy leaves the source on disk intact. Saving and closing writes the recovered draft and returns home.');
   const projectId = await application.evaluate(() => { globalThis.__cleanupProbe.holdPaste = true; return globalThis.__cleanupProbe.current().id; });
   await page.evaluate(id => { window.__lateContext = window.editor.pasteContext(id, { name: 'Delayed reference', text: 'Synthetic context arriving before its service queue.' }); }, projectId);
   await poll(() => application.evaluate(() => Boolean(globalThis.__cleanupProbe.releasePaste)), 'older IPC paused before its service queue');

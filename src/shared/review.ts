@@ -69,6 +69,7 @@ export function proposalChanges(text: string, c: Comment): { from: number; to: n
   const replacement = c.draft === undefined ? c.replacement : c.draft;
   if (replacement === null) throw new Error('This comment is a question without a replacement.');
   const changes = [{ from: c.from, to: c.to, insert: replacement }];
+  if (!c.packages.length) return changes;
   const openings = controls(text).filter(t => t.name === 'begin' && t.argument === 'document');
   const preambleEnd = openings[0]?.from ?? -1;
   const loaded = literalPackages(text.slice(0, Math.max(0, preambleEnd)));

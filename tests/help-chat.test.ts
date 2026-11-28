@@ -27,7 +27,7 @@ async function fixture(write = writeJSON) {
   const directory = path.join(root, 'runtime', 'help-chats');
   const service = new HelpChat(projects, client, directory, help, undefined, write);
   const input = chatInputSchema.parse({ projectId: paper.id, source, from: 0, to: 27, paper: 'draft', message: 'Improve the language.', editorState: { pdf: 'older', unsaved: true, error: 'Synthetic compile error', compilation: 'Synthetic log' } });
-  return { root, file, projects, paper, client, directory, service, input, stored: path.join(directory, digest(paper.path) + '.json') };
+  return { root, file, projects, paper, client, directory, service, input, stored: path.join(directory, digest(projects.contextOwner(paper.id)) + '.json') };
 }
 async function ask(f: Awaited<ReturnType<typeof fixture>>, input = f.input) { const preview = await f.service.preview(input); return f.service.send({ projectId: input.projectId }, preview.id, () => {}); }
 
@@ -39,7 +39,7 @@ test('chat preserves its question before calling Codex, sends real image items s
     const payload = JSON.parse(prompt); assert.equal(payload.application.version, '0.3.0'); assert.equal(payload.source.text, undefined); assert(!prompt.includes(source)); assert(reader);
     assert.equal((await reader.call('references_read', { fileId: 'current-draft' }) as any).excerpts[0].text, source);
     assert.equal(effort, 'xhigh'); assert.equal(fast, true);
-    assert(!prompt.includes(screenshot.dataUrl)); assert.deepEqual(options, { purpose: 'help', model: 'gpt-6.1-sol', images: [screenshot.dataUrl] }); called = true; return answer();
+    assert(!prompt.includes(screenshot.dataUrl)); assert.deepEqual(options, { purpose: 'help', model: 'gpt-6.2-sol', images: [screenshot.dataUrl] }); called = true; return answer();
   };
   const beforeReview = JSON.stringify(f.projects.get(f.paper.id).review);
   const reply = await ask(f, { ...f.input, images: [screenshot] });
@@ -67,6 +67,11 @@ test('editor help has no paper text, references or comment wording; toggles and 
   assert.throws(() => chatInputSchema.parse({ ...input, includeReferences: true }));
   const enabled = chatContext({ ...f.input, paper: 'none', includeDiagnostics: true }, await help(), []);
   assert.equal(enabled.context.diagnostics?.error, 'Synthetic compile error'); assert(!('source' in enabled.context));
+  const comment = commentSchema.parse({ id: 'selected', title: 'Check notation', explanation: 'Check the variable.', original: 'notation', replacement: null, validity: 'stale' });
+  const excluded = chatContext({ ...f.input, comment, includeComment: false }, await help(), []);
+  assert.equal(excluded.context.editorState.commentKind, null);
+  assert.equal(excluded.context.editorState.attachment, null);
+  assert(!excluded.documents.some(doc => doc.id === 'comment-discussion'));
 });
 
 test('two documents in the same folder keep separate conversations across reopen; clearing one preserves the other and source', async () => {
@@ -92,7 +97,7 @@ test('preview is bound to conversation, consumed once and invalidated by a chang
   await f.service.send({ projectId: f.paper.id }, ready.id, () => {});
   await assert.rejects(f.service.send({ projectId: f.paper.id }, ready.id, () => {}), /expired/);
   const stale = await f.service.preview(f.input);
-  await writeJSON(f.stored, { version: 1, owner: f.paper.path, turns: [] });
+  await writeJSON(f.stored, { version: 1, owner: f.projects.contextOwner(f.paper.id), turns: [] });
   await assert.rejects(f.service.send({ projectId: f.paper.id }, stale.id, () => {}), /conversation changed/);
   assert.equal(calls, 1);
 });
@@ -191,7 +196,7 @@ test('oversized UTF-8 aggregate is rejected before a model call, preserving prev
   const f = await fixture(); let calls = 0; f.client.run = async () => { calls++; return answer(); };
   await f.service.state({ projectId: f.paper.id });
   const turn = chatTurnSchema.parse({ id: randomUUID(), createdAt: new Date().toISOString(), message: 'Earlier question', context: '界'.repeat(70000), labels: [], images: [], status: 'complete', reply: 'Earlier answer' });
-  const record = { version: 1, owner: f.paper.path, turns: Array.from({ length: 70 }, () => ({ ...turn, id: randomUUID() })) };
+  const record = { version: 1, owner: f.projects.contextOwner(f.paper.id), turns: Array.from({ length: 70 }, () => ({ ...turn, id: randomUUID() })) };
   await writeJSON(f.stored, record, CHAT_LIMITS.recordBytes); const before = await fs.readFile(f.stored);
   assert(before.length > 14000000 && before.length < CHAT_LIMITS.recordBytes);
   await assert.rejects(f.service.preview(f.input), /16 MB storage limit/);
@@ -306,7 +311,7 @@ test('Side Chat model, effort and speed travel with its frozen request without c
   };
   await ask(f, { ...f.input, model: 'test-chat-model', effort: 'low', fastMode: true });
   assert.equal(calls, 1); assert.deepEqual({ effort: paper.effort, fastMode: paper.fastMode }, before);
-  assert.equal(chatInputSchema.parse({ ...f.input, model: undefined }).model, 'gpt-6.1-sol');
+  assert.equal(chatInputSchema.parse({ ...f.input, model: undefined }).model, 'gpt-6.2-sol');
   assert.equal(chatInputSchema.parse({ ...f.input, model: null }).model, null);
 });
 

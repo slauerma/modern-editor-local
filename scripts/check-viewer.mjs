@@ -1,3 +1,4 @@
+import { editorWindowProbe } from './editor-window-probe.mjs';
 // Native desktop check: synthetic text, real TeX, controlled preamble answer.
 // Run after npm run build; use --playwright-package for an installed Playwright.
 import fs from 'node:fs/promises';
@@ -34,7 +35,7 @@ const controlled = `
 codex.preamble = async()=>{viewerProbe.preambles++;return {preamble:'\\\\documentclass{article}\\n\\\\begin{document}',ending:'\\\\end{document}',explanation:'Synthetic wrapper.',needsInput:null};};
 `;
 await build({ entryPoints: [path.join(appRoot, 'src/main/index.ts')], outfile: path.join(copy, 'dist/main.cjs'), bundle: true, platform: 'node', format: 'cjs', target: 'node22', external: ['electron'],
-  plugins: [{ name: 'viewer-probe', setup(b) { b.onLoad({ filter: /src\/main\/index\.ts$/ }, async a => ({ contents: await fs.readFile(a.path, 'utf8') + injection + controlled, loader: 'ts' })); } }] });
+  plugins: [editorWindowProbe(injection + controlled)] });
 const reader = await build({ stdin: { contents: `
 import {EditorView} from '@codemirror/view';
 import {undoDepth} from '@codemirror/commands';
@@ -68,7 +69,7 @@ async function open(file) {
   await application.evaluate((_, file) => { globalThis.__viewerProbe.file = file; }, file);
   await button('Open a LaTeX or text file').click(); await page.locator('.source-pane .cm-content').waitFor(); if (await button('Dismiss notice').count()) await button('Dismiss notice').click();
 }
-async function home() { if (!await button('Close project').isVisible()) await button('Actions ▾').click(); await button('Close project').click(); await button('Close and keep data').click(); await button('Open a LaTeX or text file').waitFor(); await page.evaluate(reader.outputFiles[0].text); }
+async function home() { if (!await button('Close project').isVisible()) await button('Actions ▾').click(); await button('Close project').click(); await button(/^Close (and keep data|with recovery copy)$/).click(); await button('Open a LaTeX or text file').waitFor(); await page.evaluate(reader.outputFiles[0].text); }
 async function snapshot(name) { await page.screenshot({ path: path.join(evidence, name + '.png') }); }
 async function pdfGeometry() {
   return page.locator('#pdf-surface > .pdf-reader .pdf-scroll').evaluate(el => {

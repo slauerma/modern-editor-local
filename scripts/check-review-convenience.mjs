@@ -1,3 +1,4 @@
+import { editorWindowProbe } from './editor-window-probe.mjs';
 // Synthetic native UI regression; never opens a real paper or calls a model.
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -25,13 +26,13 @@ codex.client.run=async(prompt,schema,progress,effort,fast)=>{
   return {comments:[]};
 };
 codex.client.cancel=async()=>{probe.release?.();};
-CodexClient.prototype.listModels=async()=>{probe.catalog++;return ['gpt-6.1-sol','gpt-6-astra','gpt-6-luna'].map((id,i)=>({id,name:id,isDefault:i===0,efforts:['low','medium','high','xhigh','max','ultra'],fast:i!==2,images:true}));};
+CodexClient.prototype.listModels=async()=>{probe.catalog++;return ['gpt-6.2-sol','gpt-6.2-astra','gpt-6-luna'].map((id,i)=>({id,name:id,isDefault:i===0,efforts:['low','medium','high','xhigh','max','ultra'],fast:i!==2,images:true}));};
 codex.client.accountLimits=async()=>{probe.limits++;return {checkedAt:new Date().toISOString(),windows:[{name:'Codex · Primary',usedPercent:25,minutes:300,resetsAt:2000000000}]};};
-probe.seedUsage=async()=>{for(const known of [true,false])await usage.record({id:randomUUID(),createdAt:new Date().toISOString(),scope:usageScope(),purpose:'review',model:'gpt-6-astra',effort:'high',fastMode:true,outcome:known?'complete':'cancelled',elapsedMs:known?5200:900,firstAnswerMs:known?1800:null,connectMs:100,setupMs:300,tokens:known?{totalTokens:1200,inputTokens:1000,cachedInputTokens:600,outputTokens:200,reasoningOutputTokens:100}:null});};
+probe.seedUsage=async()=>{for(const known of [true,false])await usage.record({id:randomUUID(),createdAt:new Date().toISOString(),scope:usageScope(),purpose:'review',model:'gpt-6.2-astra',effort:'high',fastMode:true,outcome:known?'complete':'cancelled',elapsedMs:known?5200:900,firstAnswerMs:known?1800:null,connectMs:100,setupMs:300,tokens:known?{totalTokens:1200,inputTokens:1000,cachedInputTokens:600,outputTokens:200,reasoningOutputTokens:100}:null});};
 globalThis.__convenienceProbe=probe;
 `;
 await build({ entryPoints: [path.join(repo, 'src/main/index.ts')], outfile: path.join(copy, 'dist/main.cjs'), bundle: true, platform: 'node', format: 'cjs', target: 'node22', external: ['electron'],
-  plugins: [{ name: 'convenience-probe', setup(b) { b.onLoad({ filter: /src\/main\/index\.ts$/ }, async a => ({ contents: await fs.readFile(a.path, 'utf8') + injection, loader: 'ts' })); } }] });
+  plugins: [editorWindowProbe(injection)] });
 const reader = await build({ stdin: { contents: `
 import {EditorView} from '@codemirror/view';
 const view=()=>EditorView.findFromDOM(document.querySelector('.source-pane .cm-content'));
@@ -71,7 +72,7 @@ try {
   await button('Review with Codex').click();const instructions=page.getByLabel('Instructions for this review');await instructions.fill('Keep these instructions.');
   assert.equal(await application.evaluate(()=>globalThis.__convenienceProbe.catalog),0);
   await page.getByLabel('Model, effort and speed',{exact:true}).click();await poll(()=>page.getByLabel('Review model',{exact:true}).isEnabled(),'model controls');
-  await page.getByLabel('Review model',{exact:true}).selectOption('gpt-6-astra');await poll(()=>page.getByLabel('Review effort',{exact:true}).isEnabled(),'saved model');
+  await page.getByLabel('Review model',{exact:true}).selectOption('gpt-6.2-astra');await poll(()=>page.getByLabel('Review effort',{exact:true}).isEnabled(),'saved model');
   await page.getByLabel('Review effort',{exact:true}).selectOption('high');await poll(()=>page.getByLabel('Review speed',{exact:true}).isEnabled(),'saved effort');
   await page.getByLabel('Review speed',{exact:true}).selectOption('fast');await poll(()=>button('Start review').isEnabled(),'saved speed');
   const hint=page.getByRole('button',{name:'About review model and speed',exact:true});
@@ -81,12 +82,14 @@ try {
   await page.mouse.move(20,20);await page.keyboard.press('Escape');
   await shot('02-review-controls');
   await page.getByLabel('Review model',{exact:true}).selectOption('gpt-6-luna');await poll(()=>page.getByLabel('Review speed',{exact:true}).isEnabled(),'Luna selected');assert(await button('Start review').isDisabled());
-  await page.getByLabel('Review model',{exact:true}).selectOption('gpt-6-astra');await poll(()=>button('Start review').isEnabled(),'Astra restored');
+  await page.getByLabel('Review model',{exact:true}).selectOption('gpt-6.2-astra');await poll(()=>button('Start review').isEnabled(),'Astra restored');
   await button('Close review request').click();await button('Review with Codex').click();assert.equal(await instructions.inputValue(),'Keep these instructions.');
-  await poll(()=>page.getByLabel('Model, effort and speed',{exact:true}).innerText().then(s=>/(?:GPT-6 Astra|gpt-6-astra).*High.*Fast/.test(s)),'restored model summary');
+  await poll(()=>page.getByLabel('Model, effort and speed',{exact:true}).innerText().then(s=>/(?:GPT-6.2 Astra|gpt-6.2-astra).*High.*Fast/.test(s)),'restored model summary');
   await button('Start review').click();await page.getByLabel('Review progress and controls',{exact:true}).waitFor();
   assert.equal((await page.locator('.review-content').boundingBox()).y,yBefore);
-  await page.getByLabel('Review progress and controls',{exact:true}).click();await button('Stop review').waitFor();await shot('03-quiet-progress');await button('Stop review').click();
+  await page.getByLabel('Review progress and controls',{exact:true}).click();
+  const stopInComments = page.getByLabel('Source comments',{exact:true}).getByRole('button',{name:'Stop review',exact:true});
+  await stopInComments.waitFor();await shot('03-quiet-progress');await stopInComments.click();
   await poll(()=>button('Review with Codex').isEnabled(),'review cancelled');assert.equal((await page.locator('.review-content').boundingBox()).y,yBefore);
   assert.deepEqual(await application.evaluate(()=>({effort:globalThis.__convenienceProbe.effort,fast:globalThis.__convenienceProbe.fast})),{effort:'high',fast:true});
   receipt.checks.push('Review opens without catalog/model requests; direct model/effort/speed choices persist and reach the request; unsupported Fast blocks Start; instructions retained. Progress start/stop leaves comment geometry unchanged.');
@@ -100,7 +103,7 @@ try {
   await page.getByLabel('Record local usage metadata').click();await poll(()=>page.evaluate(async()=>(await window.editor.usageState()).enabled),'recording enabled');
   await button('Close').click();
   receipt.checks.push('Usage history includes available/missing token reports, paper filter and recording toggle. Account limits load only on request and are distinct from token totals.');
-  await button('Actions ▾').click();await button('Close project').click(); await button('Close and keep data').click();await button('Open a LaTeX or text file').waitFor();await open();
+  await button('Actions ▾').click();await button('Close project').click(); await button(/^Close (and keep data|with recovery copy)$/).click();await button('Open a LaTeX or text file').waitFor();await open();
   assert.equal(await page.evaluate(()=>window.readSource()),updated);assert(await button('Accept').isEnabled());assert.equal(await fs.readFile(file,'utf8'),text);
   assert.deepEqual(receipt.rendererErrors,[]);receipt.passed=true;receipt.checks.push('Recovered unsaved draft and anchors survive close/reopen; disk manuscript unchanged; no renderer errors.');
 } catch(error){receipt.passed=false;receipt.failure=String(error.stack??error);try{await shot('failure');}catch{}throw error;}

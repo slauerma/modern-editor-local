@@ -4,8 +4,11 @@ import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { readJSON, readRegularFile, digest } from './files.ts';
 import { writeSourceCopy } from './source-export.ts';
+import { buildOwnerSchema } from './build-records.ts';
+import { captureBuildDirectory } from './build-input-plan.ts';
+import { paperLocation } from './paper-location.ts';
 
-const persistentEntries = ['papers', 'builds', 'codex-context', 'last-project.json', 'tool-settings.json'];
+const persistentEntries = ['papers', 'builds', 'builds-records', 'codex-context', 'last-project.json', 'tool-settings.json'];
 const importing = '.runtime-importing.json', ready = '.storage-ready.json', stagingName = '.migration-copies';
 type Inventory = { files: { relative: string; size: number; hash: string }[]; directories: string[] };
 type Options = { directory: string; legacyDirectory?: string; isolated?: boolean; beforeCopy?: (relative: string) => Promise<void>; beforeReady?: () => Promise<void> };
@@ -61,13 +64,30 @@ function remapPaper(file: unknown, legacy: string, destination: string) {
   return path.join(destination, path.relative(legacy, file));
 }
 async function adjustedMetadata(source: string, relative: string, destination: string): Promise<Buffer | null> {
-  if (relative !== 'last-project.json' && !/^builds[/\\][a-f0-9-]{36}[/\\]\.editor-pdf-snapshot\.json$/.test(relative)) return null;
+  const ownerRecord = /^builds-records[/\\]([a-f0-9-]{36})[/\\]\.editor-build\.json$/.exec(relative);
+  if (relative !== 'last-project.json' && !/^(builds|builds-records)[/\\][a-f0-9-]{36}[/\\]\.editor-pdf-snapshot\.json$/.test(relative) && !ownerRecord) return null;
   const bytes = await readRegularFile(path.join(source, relative), 1000000);
   try {
     const value = JSON.parse(bytes.toString('utf8'));
     if (!value || typeof value !== 'object' || Array.isArray(value)) return bytes;
     const key = relative === 'last-project.json' ? 'path' : 'owner', updated = remapPaper(value[key], source, destination);
+    if (ownerRecord) {
+      // Rebind only an already valid main-owned identity after verified copying.
+      // Legacy compiler markers are copied verbatim, never promoted.
+      const marker = buildOwnerSchema.parse(value), id = ownerRecord[1], oldJob = path.join(source, 'builds', id), newJob = path.join(destination, 'builds', id);
+      const old = await fs.lstat(oldJob), next = await fs.lstat(newJob);
+      if (marker.id !== id || !old.isDirectory() || old.isSymbolicLink() || old.dev !== marker.directory.dev || old.ino !== marker.directory.ino || await fs.realpath(oldJob) !== oldJob || !next.isDirectory() || next.isSymbolicLink() || await fs.realpath(newJob) !== newJob) return bytes;
+      return Buffer.from(JSON.stringify({ ...marker, owner: updated, directory: { dev: next.dev, ino: next.ino } }, null, 2) + '\n');
+    }
     if (updated === value[key]) return bytes;
+    if (relative === 'last-project.json' && typeof updated === 'string') {
+      // Runtime migration just inventoried the old app-owned papers and created
+      // the verified copy's parent. External papers keep their original identity.
+      let directory;
+      try { await paperLocation(value.path, value.directory, value.fileIdentity); directory = await captureBuildDirectory(path.dirname(updated)); }
+      catch { /* The copied shortcut stays visible for explicit location. */ }
+      return Buffer.from(JSON.stringify({ path: updated, directory }, null, 2) + '\n');
+    }
     return Buffer.from(JSON.stringify({ ...value, [key]: updated }, null, 2) + '\n');
   } catch { return bytes; } // Preserve malformed records for the ordinary recovery diagnostics.
 }

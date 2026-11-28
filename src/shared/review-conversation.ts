@@ -3,7 +3,7 @@ import type { Comment } from './contracts.ts';
 
 export const reviewModeSchema = z.enum(['continue', 'fresh']);
 export type ReviewMode = z.infer<typeof reviewModeSchema>;
-export type ReviewConversationInfo = { id: string; label: string; createdAt: string; updatedAt: string; requests: number; hasThread: boolean };
+export type ReviewConversationInfo = { id: string; label: string; createdAt: string; updatedAt: string; requests: number; hasThread: boolean; needsReconnect?: boolean };
 export type ReviewConversationState = { active: ReviewConversationInfo | null; conversations: ReviewConversationInfo[] };
 export type ReviewTurnInfo = { id: string; createdAt: string; kind: 'review' | 'discussion' | 'paper-chat'; instruction: string; sourceHash: string; status: 'pending' | 'complete' | 'failed' | 'stopped' };
 export type ReviewConversationHistory = { items: ReviewTurnInfo[]; nextOffset: number | null };

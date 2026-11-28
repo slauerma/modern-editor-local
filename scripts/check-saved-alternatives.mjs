@@ -1,3 +1,4 @@
+import { editorWindowProbe } from './editor-window-probe.mjs';
 // Native desktop regression: synthetic paper, controlled Codex responses, real persistence.
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -41,7 +42,7 @@ codex.client.run = async(prompt,schema,progress,effort,fast,reader,config)=>{
 globalThis.__choiceProbe=choiceProbe; globalThis.__choiceProjects=projects;
 `;
 await build({ entryPoints: [path.join(appRoot, 'src/main/index.ts')], outfile: path.join(copy, 'dist/main.cjs'), bundle: true, platform: 'node', format: 'cjs', target: 'node22', external: ['electron'],
-  plugins: [{ name: 'choice-probe', setup(b) { b.onLoad({ filter: /src\/main\/index\.ts$/ }, async a => ({ contents: await fs.readFile(a.path, 'utf8') + injection, loader: 'ts' })); } }] });
+  plugins: [editorWindowProbe(injection)] });
 const helper = await build({ stdin: { contents: `
 import {EditorView} from '@codemirror/view';
 const view=()=>EditorView.findFromDOM(document.querySelector('.source-pane .cm-content'));
@@ -105,7 +106,7 @@ try {
   assert.equal(reviewCalls[1].value.rejectedSuggestions.totalRejected,1);
   await snapshot('02-background-arrival');
   receipt.checks.push('Current automatic-arrival switch controls an in-flight review; integration preserves selection/draft and suppresses rejected repeat.');
-  await arrival(false); await actions('Close project'); await button('Close and keep data').click(); await button('Open a LaTeX or text file').waitFor();
+  await arrival(false); await actions('Close project'); await button(/^Close (and keep data|with recovery copy)$/).click(); await button('Open a LaTeX or text file').waitFor();
   await open(); await page.getByRole('heading',{name:'Choose a concise wording'}).waitFor(); await button('Edit').click();
   assert.equal(await draft.inputValue(),'My draft while Codex works.'); assert.equal(await arrival(),false);
   assert.equal(await wording.locator('option').count(),4);

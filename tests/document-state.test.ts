@@ -138,6 +138,24 @@ test('legacy history imports only hash-verified versions owned by valid matching
   await assert.rejects(fs.stat(path.join(documentStatePath(f.a), 'backups', path.basename(other.backup))), { code: 'ENOENT' });
   assert.equal(await fs.readFile(f.a, 'utf8'), 'First source\n');
 });
+test('Recover source attributes each legacy backup individually, including plain text papers', async () => {
+  const f = await fixture(), txt = path.join(f.root, 'notes.txt');
+  try {
+    await fs.writeFile(txt, 'Today’s notes');
+    const a = await legacyVersion(f, 'Earlier TeX');
+    const b = await legacyVersion(f, 'Earlier notes', path.basename(txt));
+    await fs.writeFile(path.join(a.legacy, 'review.json'), JSON.stringify(f.p.review));
+    const orphan = 'Unassigned old backup';
+    await fs.writeFile(path.join(a.legacy, 'backups', `source-${digest(orphan)}.tex`), orphan);
+    for (const [file, expected, other] of [[f.a, a, b], [txt, b, a]] as const) {
+      const recovered = await inspectSourceRecovery(file);
+      const versions = recovered.choices.map(c => c.text);
+      assert(versions.includes(expected.bytes));
+      assert(!versions.includes(other.bytes) && !versions.includes(orphan));
+      assert(recovered.notices.some(n => n.includes('could not be attributed')));
+    }
+  } finally { await fs.rm(f.root, { recursive: true, force: true }); }
+});
 test('previously migrated documents gain missing legacy history without replaying old comments and imports stay idempotent', async () => {
   const f = await fixture();
   await f.service.persist({ projectId: f.p.id, text: 'Newer draft', review: { ...f.p.review, activeId: 'newer-review' } });

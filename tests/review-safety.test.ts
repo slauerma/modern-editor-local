@@ -57,6 +57,37 @@ test('a full-review import respects another root and an outdated revision', asyn
   assert.throws(() => proposalChanges(f.p.text, imported.comments[0]));
 });
 
+test('outside JSON imports proposals as pending; reopening the local review preserves the author’s decisions', async () => {
+  const f = await fixture('First result: ' + quote);
+  const incoming = { ...comment(), decision: 'dismissed', later: true, rejectionReason: 'Another reader’s reason', draft: 'Unselected personal wording',
+    appliedText: 'Earlier wording', replyDraft: 'Unsent note', messages: [{ role: 'user', text: 'Private discussion', createdAt: '2026-01-01' }] };
+  const external = path.join(f.root, 'external.json');
+  await fs.writeFile(external, JSON.stringify({ ...f.p.review, comments: [incoming] }));
+  const read = await f.projects.import(external, f.p.id, f.p.text), c = read.comments[0];
+  assert.equal(c.decision, 'open'); assert.equal(c.validity, 'current'); assert.equal(c.later, false);
+  assert.deepEqual(c.messages, []); assert.equal(c.replyDraft, ''); assert.equal(c.draft, undefined);
+  assert.equal(c.rejectionReason, undefined); assert.equal(c.appliedText, undefined); assert.equal(c.replacement, incoming.replacement);
+  const local = { ...c, decision: 'dismissed' as const, rejectionReason: 'My own reason' };
+  await f.projects.save({ projectId: f.p.id, text: f.p.text, review: { ...read, comments: [local] } });
+  const restored = (await f.projects.open(f.file)).review.comments[0];
+  assert.equal(restored.decision, 'dismissed'); assert.equal(restored.rejectionReason, 'My own reason');
+});
+test('instructions travel with a paper but take effect only when confirmed locally', async () => {
+  const f = await fixture();
+  await f.projects.setPaperInstructions(f.p.id, 'Prefer plain verbs.');
+  assert.equal((await f.projects.open(f.file)).paperInstructions, 'Prefer plain verbs.');
+  const other = new ProjectService(path.join(f.root, 'other-profile'));
+  const opened = await other.open(f.file);
+  assert.equal(opened.paperInstructions, ''); assert.equal(opened.unconfirmedInstructions, 'Prefer plain verbs.');
+  await other.setEffort(opened.id, 'low');
+  const retained = await other.open(f.file);
+  assert.equal(retained.unconfirmedInstructions, 'Prefer plain verbs.');
+  await other.setPaperInstructions(retained.id, retained.unconfirmedInstructions!);
+  assert.equal((await other.open(f.file)).paperInstructions, 'Prefer plain verbs.');
+  await f.projects.setPaperInstructions(f.projects.current!.id, 'Revised elsewhere.');
+  const changed = await other.open(f.file);
+  assert.equal(changed.paperInstructions, ''); assert.equal(changed.unconfirmedInstructions, 'Revised elsewhere.');
+});
 test('a merged comment list cannot install a state that recovery rejects', () => {
   const comments = Array.from({ length: 2000 }, (_, i) => ({ ...comment(), id: 'c' + i }));
   const state = initialState(quote, comments);

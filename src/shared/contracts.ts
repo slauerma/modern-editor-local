@@ -33,6 +33,7 @@ export const commentSchema = z.object({
   from: z.number().int().nonnegative().default(0), to: z.number().int().nonnegative().default(0),
   decision: z.enum(['open', 'applied', 'dismissed', 'resolved']).default('open'),
   rejectionReason: z.string().max(2000).optional(),
+  reassessedAt: z.string().datetime().optional(),
   later: z.boolean().default(false),
   validity: z.enum(['current', 'stale', 'ambiguous', 'missing', 'unconfirmed']).default('missing'),
   draft: z.string().max(100000).nullable().optional().transform(value => value ?? undefined), appliedText: z.string().max(100000).optional(),
@@ -100,7 +101,7 @@ export const preambleProposalSchema = z.object({ explanation: z.string().max(400
 export type PreambleProposal = z.infer<typeof preambleProposalSchema>;
 export const preambleRequestSchema = z.object({ projectId: z.string(), text: z.string().min(1).max(120000), engine: engineSchema, previousAttempt: z.object({ proposal: preambleProposalSchema, log: z.string().max(16000) }).optional() });
 export type PreambleRequest = z.infer<typeof preambleRequestSchema>;
-export type Project = { id: string; path: string; name: string; text: string; diskHash: string; review: Review; recovered: boolean; notices: string[]; engine: Engine; effort: Effort; fastMode: boolean; paperInstructions: string; editPreferences?: import('./paper-guidance.ts').EditPreferences; baseline: Baseline | null; sessionBaseline?: Baseline; workspace?: WorkspaceState; restoredPdf?: { build: Build; text: string } };
+export type Project = { reviewModel?: string | null; id: string; path: string; name: string; text: string; diskHash: string; review: Review; recovered: boolean; notices: string[]; engine: Engine; effort: Effort; fastMode: boolean; paperInstructions: string; unconfirmedInstructions?: string; editPreferences?: import('./paper-guidance.ts').EditPreferences; baseline: Baseline | null; sessionBaseline?: Baseline; workspace?: WorkspaceState; restoredPdf?: { build: Build; text: string } };
 export type Diagnostic = { severity: 'error' | 'warning'; message: string; line?: number; file?: string };
 export type BuildInputLimits = { maxBytes: number; maxFiles: number };
 export type BuildInputPreparation = { status: 'needs-selection'; reason: string; canAskCodex?: boolean; issues: string[]; requiredPaths: string[]; requiredBytes?: number; requiredFiles?: number; selectedBytes?: number; selectedFiles?: number; inventory: { paths: { relative: string; size: number }[]; truncated: boolean; visitedEntries: number }; limits: BuildInputLimits };
@@ -114,22 +115,26 @@ export type SourceRequest = z.infer<typeof sourceRequestSchema>;
 export type SourceLocation = { kind: 'mapped'; buildId: string; from: number; to: number; line: number } | { kind: 'compile' | 'unavailable'; reason: string };
 export type BuildValidation = { status: 'valid' | 'changed' | 'deferred' | 'unavailable' };
 export type PdfLocation = { kind: 'mapped'; buildId: string; page: number; x: number; y: number; width: number; height: number } | { kind: 'compile' | 'unavailable'; reason: string };
-export type ReviewRequest = { changesSince?: string; projectId: string; text: string; from: number; to: number; instructions: string; conversationMode?: import('./review-conversation.ts').ReviewMode; localEditsOnly?: boolean; autoAddComments?: boolean; attachmentPreviewId?: string; requestId?: string };
+export type ReviewRequest = { sectionRunId?: string; reassessCommentId?: string; changesSince?: string; projectId: string; text: string; from: number; to: number; instructions: string; conversationMode?: import('./review-conversation.ts').ReviewMode; localEditsOnly?: boolean; autoAddComments?: boolean; attachmentPreviewId?: string; requestId?: string };
 export type ReplyRequest = { projectId: string; text: string; comment: Comment; message: string; requestId?: string; attachmentPreviewId?: string; deeper?: boolean; action?: ReplyAction };
 export type CodexReply = z.infer<typeof codexReplySchema>;
 const resultBase = { schemaVersion: z.union([z.literal(1), z.literal(2)]), id: z.string().uuid(), rootFile: z.string().max(500), sourceHash: z.string().regex(/^[a-f0-9]{64}$/), createdAt: z.string().datetime() };
 export const resultSchema = z.discriminatedUnion('kind', [
-  z.object({ ...resultBase, kind: z.literal('review'), comments: commentsSchema, originRequestId: z.string().uuid().optional(), autoAddComments: z.boolean().optional(), delivery: z.literal('side-chat-suggest').optional() }),
+  z.object({ ...resultBase, kind: z.literal('review'), comments: commentsSchema, originRequestId: z.string().uuid().optional(), autoAddComments: z.boolean().optional(), delivery: z.literal('side-chat-suggest').optional(), reassessment: z.object({ commentId: z.string().min(1).max(200), original: z.string().max(100000) }).optional() }),
   z.object({ ...resultBase, kind: z.literal('reply'), commentId: z.string().min(1).max(200), original: z.string().max(100000), answer: codexReplySchema })
 ]).transform(value => (value.kind === 'review' ? value.comments.some(c => c.alternatives?.length) : value.answer.alternatives?.length)
   ? { ...value, schemaVersion: 2 as const } : value).superRefine(boundedJSON);
-export type WaitingResult = z.infer<typeof resultSchema>;
+export type WaitingResult = z.infer<typeof resultSchema> & { recoveredFromArchive?: true };
 export type SourceRecovery = { name: string; choices: { label: string; text: string }[]; notices: string[] };
 export type EditorAPI = {
   usageState(): Promise<import('./usage.ts').UsageState>;
   commentReady(requestId: string, delivery: 'automatic' | 'manual'): Promise<void>;
   configureUsage(enabled: boolean): Promise<import('./usage.ts').UsageState>;
   accountLimits(): Promise<import('./usage.ts').AccountLimits>;
+  setPaperReviewModel(projectId: string, value: { model?: string | null }): Promise<void>;
+  newPaperWindow(): Promise<void>;
+  reserveCleanup(): Promise<void>;
+  closeFailed(message: string): Promise<void>;
   setReviewModel(model: string | null): Promise<ToolSettingsState>;
   projectFiles(projectId: string): Promise<import('./project-files.ts').ProjectFiles>;
   fileAction(projectId: string, id: string, action: 'reveal' | 'copy'): Promise<void>;
@@ -153,25 +158,28 @@ export type EditorAPI = {
   sendChat(scope: import('./help-chat.ts').ChatScope, previewId: string): Promise<import('./help-chat.ts').ChatTurn>;
   cancelChat(): Promise<void>;
   onChatProgress(callback: (message: string) => void): () => void;
-  openProject(): Promise<Project | import('./text-import.ts').TextImportPreview | null>;
+  openProject(locate?: boolean): Promise<Project | import('./text-import.ts').TextImportPreview | null>;
   recentProjects(): Promise<import('./recent-projects.ts').RecentProjects>;
   openRecentProject(id: string): Promise<Project | import('./text-import.ts').TextImportPreview | null>;
   saveTextImport(id: string, encoding: import('./text-import.ts').TextEncoding): Promise<Project | null>;
   cancelTextImport(id: string): Promise<void>;
-  resumeProject(): Promise<Project | null>;
+  resumeProject(): Promise<Project | import('./text-import.ts').TextImportPreview | null>;
   closeProject(projectId: string): Promise<void>;
   previewProjectCleanup(projectId: string): Promise<import('./project-cleanup.ts').CleanupPreview>;
   cancelProjectCleanup(): Promise<void>;
   confirmProjectCleanup(projectId: string, previewId: string): Promise<import('./project-cleanup.ts').CleanupResult>;
   openCleanupArchive(): Promise<void>;
-  openDemo(): Promise<Project>;
+  openDemo(): Promise<Project | null>;
   openDraft(): Promise<Project | null>;
   listCleanupPapers(input: { mode: import('./project-cleanup.ts').CleanupMode; days: number }): Promise<import('./project-cleanup.ts').CleanupPapers>;
   chooseCleanupPaper(input: { mode: import('./project-cleanup.ts').CleanupMode; days: number }): Promise<import('./project-cleanup.ts').CleanupPapers | null>;
   previewDataCleanup(input: { ids: string[]; mode: import('./project-cleanup.ts').CleanupMode; days: number }): Promise<import('./project-cleanup.ts').CleanupPreview>;
   confirmDataCleanup(previewId: string): Promise<import('./project-cleanup.ts').CleanupResult>;
+  signInCodex(settings: ToolSettings): Promise<void>;
+  cancelCodexSignIn(): Promise<void>;
   getSetup(): Promise<ToolSettingsState>;
   chooseTool(tool: 'codex' | 'latexmk'): Promise<string | null>;
+  discardToolSelections(): Promise<void>;
   saveSetup(settings: ToolSettings): Promise<ToolSettingsState>;
   setPaperReviewSettings(projectId: string, settings: PaperReviewSettings): Promise<void>;
   checkSetup(settings: ToolSettings): Promise<SetupCheck>;
@@ -233,7 +241,11 @@ export type EditorAPI = {
   locateSource(input: SourceRequest): Promise<SourceLocation>;
   cancelBuild(): Promise<void>;
   clearOldBuilds(keepIds: string[]): Promise<{ removed: number; retained: number }>;
+  savedSectionReview(projectId: string): Promise<import('./section-review.ts').SavedSectionReview | null>;
+  beginSectionReview(projectId: string, draft: import('./section-review.ts').SectionDraft): Promise<import('./section-review.ts').SavedSectionReview>;
+  freshSectionReview(projectId: string, runId: string): Promise<import('./section-review.ts').SavedSectionReview>;
   requestReview(input: ReviewRequest): Promise<Comment[]>;
+  reconnectReview(projectId: string): Promise<import('./review-conversation.ts').ReviewConversationState>;
   reviewConversation(projectId: string): Promise<import('./review-conversation.ts').ReviewConversationState>;
   reviewConversationHistory(projectId: string, conversationId: string, offset?: number): Promise<import('./review-conversation.ts').ReviewConversationHistory>;
   reviewConversationTurn(projectId: string, conversationId: string, requestId: string): Promise<string>;

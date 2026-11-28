@@ -37,7 +37,7 @@ export function SettingsPanel({ onClose, onUsage, onCleanup, disabled = false, p
     void window.editor.getSetup().then(value => { if (!cancelled) { setState(value); setDraft(value.settings); } }).catch(cause => { if (!cancelled) setError(message(cause)); }).finally(() => {
       if (!cancelled) { working.current = false; setBusy(''); }
     });
-    return () => { cancelled = true; live.current = false; };
+    return () => { cancelled = true; live.current = false; void window.editor.discardToolSelections().catch(() => {}); };
   }, []);
   const locked = disabled || !!busy || extraBusy || !state;
   const changed = !!state && (draft.codexSource !== state.settings.codexSource || draft.codexPath !== state.settings.codexPath || draft.latexmkPath !== state.settings.latexmkPath || (draft.codexModel ?? null) !== (state.settings.codexModel ?? null));
@@ -82,17 +82,25 @@ export function SettingsPanel({ onClose, onUsage, onCleanup, disabled = false, p
         <option value="managed">Editor-managed CLI{state ? ` · ${state.managedCodex.version}` : ''} (recommended)</option>
         <option value="custom">Custom executable</option>
       </select></label>
-      {draft.codexSource === 'managed' && <div className="settings-hint">Installed with the editor's locked dependencies. Desktop Codex updates do not change this copy. Sign in from the editor folder with <code>npm run codex:login</code> if needed.</div>}
+      {draft.codexSource === 'managed' && <div className="settings-hint">Installed with the editor's locked dependencies. Desktop Codex updates do not change this copy. ME keeps its Codex sign-in and conversations separate from ChatGPT.</div>}
       {([{ tool: 'codex', key: 'codexPath', title: 'Codex executable' }, { tool: 'latexmk', key: 'latexmkPath', title: 'LaTeX compiler (latexmk)' }] as const).filter(field => field.tool !== 'codex' || draft.codexSource !== 'managed').map(field => <label key={field.key}>
         <span>{field.title}</span>
-        <div><input type="text" spellCheck={false} autoComplete="off" aria-label={field.title} value={draft[field.key]} maxLength={4096} disabled={locked} onChange={event => update(field.key, event.target.value)} />
+        <div><input type="text" spellCheck={false} autoComplete="off" aria-label={field.title} value={draft[field.key]} readOnly disabled={locked} />
           <button disabled={locked} aria-label={`Choose ${field.title}`} onClick={() => void action('Choosing executable…', async () => {
             const selected = await window.editor.chooseTool(field.tool);
             if (selected && live.current) update(field.key, selected);
           })}>Choose…</button></div>
       </label>)}
     </div>
-    <p className="settings-hint">Use an absolute path. You can configure either tool independently; leave the other path unchanged if it is not installed. The TeX installation should keep its engines, kpsewhich and SyncTeX beside latexmk.</p>
+    <p className="settings-hint">Use Choose… to select an installed executable. Setup checks, model loading and sign-in can run it immediately. Save settings keeps the choice for future work; closing Settings discards unsaved choices. TeX engines, kpsewhich and SyncTeX must be beside latexmk.</p>
+    <div className="settings-actions">
+      <button disabled={locked || !draft.codexPath.trim()} onClick={() => void action('Signing in for ME…', async () => {
+        await window.editor.signInCodex({ ...draft });
+        if (live.current) { setStatus('Signed in for ME. You can now review or refresh models.'); setModels(null); window.dispatchEvent(new Event('review-model-changed')); }
+      })}>Sign in for ME…</button>
+      {busy === 'Signing in for ME…' && <button onClick={() => void window.editor.cancelCodexSignIn().catch(cause => setError(message(cause)))}>Cancel sign-in</button>}
+    </div>
+    <p className="settings-hint">Opens the official sign-in page. Sign in once for ME, even if you already use ChatGPT. Existing review history is kept.</p>
     <div className="settings-model">
       <label htmlFor="codex-model">Codex model</label>
       <div className="settings-actions">
@@ -119,16 +127,19 @@ export function SettingsPanel({ onClose, onUsage, onCleanup, disabled = false, p
       })}>Check setup</button>
       <button className="primary" disabled={locked || !changed || !draft.codexPath.trim() || !draft.latexmkPath.trim()} onClick={() => void action('Saving settings…', async () => {
         const saved = await window.editor.saveSetup({ ...draft });
-        if (live.current) { setState(saved); setDraft(saved.settings); setResult(null); setStatus('Settings saved.'); window.dispatchEvent(new Event('review-model-changed')); }
+        if (live.current) { setState(saved); setDraft(saved.settings); setResetUndo(null); setResult(null); setStatus('Settings saved.'); window.dispatchEvent(new Event('review-model-changed')); }
       })}>Save settings</button>
-      {changed && <button disabled={locked} onClick={() => { setDraft(state!.settings); setResetUndo(null); clearChecks(); setModels(null); }}>Discard setup changes</button>}
+      {changed && <button disabled={locked} onClick={() => void action('Discarding setup changes…', async () => {
+        await window.editor.discardToolSelections();
+        if (live.current) { setDraft(state!.settings); setResetUndo(null); clearChecks(); setModels(null); }
+      })}>Discard setup changes</button>}
       <button hidden={changesOnly} disabled={locked || !draft.codexPath.trim() || !draft.latexmkPath.trim()} onClick={() => void action('Checking and copying setup details…', async () => {
         const copied = await window.editor.copySetupDetails({ ...draft });
         if (live.current) { setResult(copied.check); setCopiedDetails(copied.details); setStatus('Setup details copied.'); }
       })}>Copy setup details</button>
       {changed && <span className="settings-hint">Unsaved settings</span>}
     </div>
-    {!changesOnly && <><p className="settings-hint">Check setup reads local version information. Compile a sample to test the paper toolchain; AI review also requires your existing Codex sign-in.</p>
+    {!changesOnly && <><p className="settings-hint">Check setup reads local version information. Compile a sample to test the paper toolchain; AI review also requires sign-in for ME.</p>
     <p className="settings-hint">Copy setup details checks the selected executables and copies editor, operating system, Codex and TeX versions. Paper text, file paths and account details are excluded.</p></>}
     {(busy || status) && <p className="settings-status" role="status">{busy || status}</p>}
     {error && <p className="error" role="alert">{error}</p>}

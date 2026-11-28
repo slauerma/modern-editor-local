@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 fs.writeFileSync('server.pid', String(process.pid));
 fs.writeFileSync('arguments.json', JSON.stringify(process.argv.slice(2)));
+fs.writeFileSync('store.json', JSON.stringify({home:process.env.CODEX_HOME,sqlite:process.env.CODEX_SQLITE_HOME}));
 const input = readline.createInterface({ input: process.stdin });
 const send = value => process.stdout.write(JSON.stringify(value) + '\n');
 let threadId = 'thread-1';
@@ -12,6 +13,9 @@ const requests = [];
 const has = name => fs.existsSync(name);
 const flags = process.argv.slice(2);
 const features = Object.fromEntries(flags.flatMap((flag,i) => flag === '--disable' || flag === '--enable' ? [[flags[i+1],flag === '--enable']] : []));
+for (const name of ['sleep_tool', 'send_message_to_user_async']) {
+  if (flags.includes('features.' + name + '=false')) features[name] = false;
+}
 if (flags.includes('features.cli_daybreak=false')) features.cli_daybreak = false;
 if (has('enabled-daybreak')) features.cli_daybreak = true;
 if (has('missing-daybreak')) delete features.cli_daybreak;
@@ -34,11 +38,16 @@ input.on('line', line => {
   }
   if (!method && referenceMode && id === 'ref-read') setTimeout(referenceFinal, 10);
   if (method && has('pause-' + method.replaceAll('/', '-'))) { notification('fixture/paused', { method }); return; }
-  if (method === 'initialize') send({ id, result: { userAgent: `${process.env.CODEX_INTERNAL_ORIGINATOR_OVERRIDE ?? params.clientInfo.name}/${has('unknown-version') ? '0.999.0' : has('new-version') ? '0.163.0' : has('runtime-160') ? '0.160.1' : has('prerelease-version') ? '0.154.0-alpha.6.2' : '0.153.4'} (fixture)` } });
+  if (method === 'initialize') send({ id, result: { userAgent: `${process.env.CODEX_INTERNAL_ORIGINATOR_OVERRIDE ?? params.clientInfo.name}/${has('unknown-version') ? '0.999.0' : has('new-version') ? '0.170.0' : has('runtime-160') ? '0.160.1' : has('prerelease-version') ? '0.154.0-alpha.6.2' : '0.153.4'} (fixture)` } });
   if (method === 'account/rateLimits/read') send({ id, result: { rateLimits: { primary: { usedPercent: 35, windowDurationMins: 300, resetsAt: 2000000000 }, secondary: null } } });
   if (method === 'config/read') {
     if (has('config-unavailable')) send({id,error:{code:-32601,message:'Unsupported config/read'}});
-    else send({id,result:{config:{features:{...features,...(has('unsafe-feature')?{plugins:true}:{}),...(has('unsafe-code-host')?{code_mode_host:!features.code_mode_host}:{}),...(has('unsafe-skill-discovery')?{skip_host_skill_discovery:false}:{})},...(has('agents-unavailable')?{}:{agents:{enabled:has('agents-enabled')||!flags.includes('agents.enabled=false')}}),web_search:'disabled',project_doc_max_bytes:0,mcp_servers:{'probe.with.dots':{command:'unused',enabled:true},'probe-two':{command:'unused',enabled:true}}}}});
+    else send({id,result:{config:{tools:{experimental_request_user_input:{enabled:has('enabled-input') || !flags.includes('tools.experimental_request_user_input.enabled=false')}},features:{...features,...(has('unsafe-feature')?{plugins:true}:{}),...(has('unsafe-code-host')?{code_mode_host:!features.code_mode_host}:{}),...(has('unsafe-skill-discovery')?{skip_host_skill_discovery:false}:{})},...(has('agents-unavailable')?{}:{agents:{enabled:has('agents-enabled')||!flags.includes('agents.enabled=false')}}),web_search:'disabled',project_doc_max_bytes:0,mcp_servers:{'probe.with.dots':{command:'unused',enabled:true},'probe-two':{command:'unused',enabled:true}}}}});
+  }
+  if (method === 'account/read') send({ id, result: { requiresOpenaiAuth: has('signed-out'), account: null } });
+  if (method === 'account/login/start') {
+    send({ id, result: { type: 'chatgpt', loginId: 'synthetic-login', authUrl: has('unsafe-login') ? 'file:///synthetic' : 'https://auth.openai.com/authorize?synthetic=1' } });
+    if (!has('hold-login')) setTimeout(() => send({ method: 'account/login/completed', params: { loginId: 'synthetic-login', success: !has('failed-login') } }), 50);
   }
   if (method === 'skills/list') {
     if (has('skills-unavailable')) { send({ id, error: { code: -32601, message: 'Unsupported skills/list' } }); return; }
@@ -52,6 +61,7 @@ input.on('line', line => {
     reviewConfig=params.config;
     const persistent = method === 'thread/resume' || params.ephemeral === false;
     const threads = has('stored-threads.json') ? JSON.parse(fs.readFileSync('stored-threads.json', 'utf8')) : [];
+    if (method === 'thread/resume' && has('writer-conflict')) { send({ id, error: { code: -32000, message: 'thread synthetic already has an active writer' } }); return; }
     if (method === 'thread/resume' && (!threads.includes(params.threadId) || has('missing-thread'))) { send({ id, error: { code: -32000, message: 'Review conversation is unavailable. Choose Fresh review.' } }); return; }
     if (method === 'thread/resume') threadId = params.threadId;
     else if (persistent) { threadId = '00000000-0000-4000-8000-' + String(threads.length + 1).padStart(12, '0'); threads.push(threadId); fs.writeFileSync('stored-threads.json', JSON.stringify(threads)); }
@@ -70,7 +80,7 @@ input.on('line', line => {
     send({id,result:{data,nextCursor:null}});
   }
   if (method === 'model/list') {
-    const names = has('gpt6-models') ? ['gpt-6.1-sol','gpt-6-sol','gpt-6-luna','fixture-model'] : ['fixture-model'];
+    const names = has('gpt6-models') ? ['gpt-6.2-sol','gpt-6.2-astra','gpt-6.1-sol','gpt-6-sol','gpt-6-luna','fixture-model'] : ['fixture-model'];
     let data = names.map(model => ({ id: model, model, displayName: model, isDefault: model === 'fixture-model', hidden: false, inputModalities: has('text-only') ? ['text'] : ['text', 'image'], supportedReasoningEfforts: (has('only-medium') ? ['medium'] : ['low', 'medium', 'high', 'xhigh', 'max', 'ultra']).map(reasoningEffort => ({ reasoningEffort })), serviceTiers: has('no-fast') ? [] : [{ id: 'priority' }] }));
     if(has('malformed-models')) data[0].supportedReasoningEfforts = null;
     if(has('duplicate-models')) data.push(data[0]);
@@ -103,6 +113,17 @@ input.on('line', line => {
       notification('item/agentMessage/delta', { turnId: 'turn-1', delta: 'Answer' });
     }
     if (mode === 'wait') return;
+    if (mode === 'announcement-only' || mode === 'announcement-then-final') {
+      const notice = { type: 'agentMessage', id: 'notice', delivery: 'async', phase: 'final_answer', text: '{"reply":"progress"}' };
+      const unphased = { type: 'agentMessage', id: 'unphased', text: '{"reply":"unmarked"}' };
+      const final = { type: 'agentMessage', id: 'final', phase: 'final_answer', text: '{"reply":"finished"}' };
+      notification('item/completed', { turnId: 'turn-1', item: notice });
+      notification('item/completed', { turnId: 'foreign', item: final });
+      notification('turn/completed', { turn: { id: 'foreign', status: 'completed', items: [final] } });
+      if (mode === 'announcement-then-final') notification('item/completed', { turnId: 'turn-1', item: final });
+      notification('turn/completed', { turn: { id: 'turn-1', status: 'completed', items: [notice, unphased] } });
+      return;
+    }
     if (mode === 'failure') { notification('turn/completed', { turn: { id: 'turn-1', status: 'failed', error: { message: 'Fixture model failure' }, items: [] } }); return; }
     const item = { id: 'answer-1', type: 'agentMessage', phase: 'final_answer', text: mode === 'invalid' ? 'not-json' : '{"reply":"Precise \\u03b8 advice","replacement":null,"packages":[]}' };
     notification('item/completed', { item: { ...item, id: 'commentary', phase: 'commentary', text: 'This is not the final result' } });

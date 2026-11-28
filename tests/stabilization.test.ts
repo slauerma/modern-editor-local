@@ -40,7 +40,9 @@ test('bounded readers reject oversized regular files and symlinks; private direc
   await assert.rejects(readRegularFile(big, 50), /at most/);
   const link = path.join(f.root, 'linked.json'); await fs.symlink(big, link);
   await assert.rejects(readJSON(link));
-  const dir = await privateDirectory(f.root, 'private');
+  const directories = await Promise.all(Array.from({ length: 8 }, () => privateDirectory(f.root, 'private')));
+  const dir = directories[0];
+  assert.ok(directories.every(created => created === dir));
   assert.equal((await fs.stat(dir)).mode & 0o777, 0o700);
 });
 test('compiler environment passes deliberate tool paths, not inherited credentials or TeX overrides', () => {

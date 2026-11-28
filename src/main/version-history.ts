@@ -3,7 +3,8 @@ import path from 'node:path';
 import { baselineSchema, historyBudgetSchema, type VersionHistory, type SavedVersion } from '../shared/contracts.ts';
 import { documentStatePath, regularDirectory } from './document-state.ts';
 import { serializeJSON } from '../shared/persistence.ts';
-import { atomicWrite, digest, privateDirectory, readJSON, readRegularFile, writeJSON } from './files.ts';
+import { atomicWrite, digest, privateDirectory, readJSON, readRegularFile } from './files.ts';
+import { paperLocation, type PaperLocation } from './paper-location.ts';
 
 const DEFAULT_BUDGET = 50000000, HASH = /^[a-f0-9]{64}$/;
 type Entry = SavedVersion & { file: string; document: string };
@@ -46,7 +47,8 @@ export async function originalSaveVersion(document: string, rootFile: string) {
 
 // Reuse Save's byte-exact backups. No history operation targets a manuscript,
 // baseline, journal or review. All mutations run in ProjectService's serial queue.
-async function scan(file: string, extraProtected: string[] = []): Promise<Scan> {
+async function scan(location: PaperLocation, extraProtected: string[] = []): Promise<Scan> {
+  const file = (await paperLocation(location.path, location.directory, location.fileIdentity)).path;
   const folder = path.dirname(file), home = path.join(folder, '.modern-editor'), documents = path.join(home, 'documents');
   const summary: VersionHistory = { versions: [], folderBytes: 0, protectedBytes: 0, budgetBytes: DEFAULT_BUDGET, notices: [] };
   const result: Scan = { summary, entries: [], safe: true };
@@ -112,6 +114,7 @@ async function scan(file: string, extraProtected: string[] = []): Promise<Scan> 
       }
     } catch (e) { result.safe = false; summary.notices.push(`A document's history could not be inspected; deletion is paused. ${String(e)}`); }
   }
+  await paperLocation(file, location.directory, location.fileIdentity);
   if (!result.safe) summary.notices.push('Folder usage may be incomplete until the preserved records can be inspected.');
   return result;
 }
@@ -120,38 +123,39 @@ async function verifiedBytes(entry: Entry) {
   if (bytes.length !== entry.bytes || digest(bytes) !== entry.id) throw new Error('The saved version changed or has an invalid checksum. It was kept.');
   return bytes;
 }
-export async function listVersions(file: string) { return (await scan(file)).summary; }
-export async function savedVersion(file: string, id: string) {
+export async function listVersions(location: PaperLocation) { return (await scan(location)).summary; }
+export async function savedVersion(location: PaperLocation, id: string) {
   if (!HASH.test(id)) throw new Error('Invalid saved version.');
-  const { entries } = await scan(file), entry = entries.find(e => e.document === documentStatePath(file) && e.id === id);
+  const { entries } = await scan(location), entry = entries.find(e => e.document === documentStatePath(location.path) && e.id === id);
   if (!entry) throw new Error('That saved version is no longer available. Refresh the history.');
   return { text: decode(await verifiedBytes(entry)), createdAt: entry.createdAt };
 }
-export async function deleteVersion(file: string, id: string) {
-  const inspected = await scan(file), entry = inspected.entries.find(e => e.document === documentStatePath(file) && e.id === id);
+export async function deleteVersion(location: PaperLocation, id: string) {
+  const inspected = await scan(location), entry = inspected.entries.find(e => e.document === documentStatePath(location.path) && e.id === id);
   if (!inspected.safe) throw new Error('History could not be verified; nothing was deleted.');
   if (!entry || entry.protectedReason) throw new Error(entry?.protectedReason ? `This version is protected: ${entry.protectedReason}.` : 'Saved version not found.');
-  await verifiedBytes(entry); await fs.unlink(entry.file);
-  return listVersions(file);
+  await verifiedBytes(entry); await paperLocation(location.path, location.directory, location.fileIdentity); await fs.unlink(entry.file);
+  return listVersions(location);
 }
-export async function pruneVersions(file: string, extraProtected: string[] = []) {
-  const inspected = await scan(file, extraProtected), { summary } = inspected;
+export async function pruneVersions(location: PaperLocation, extraProtected: string[] = []) {
+  const inspected = await scan(location, extraProtected), { summary } = inspected;
   if (!inspected.safe) return summary;
   for (const entry of inspected.entries.filter(e => !e.protectedReason).sort((a,b) => a.createdAt.localeCompare(b.createdAt))) {
     if (summary.folderBytes <= summary.budgetBytes) break;
-    try { await verifiedBytes(entry); await fs.unlink(entry.file); summary.folderBytes -= entry.bytes; }
+    try { await verifiedBytes(entry); await paperLocation(location.path, location.directory, location.fileIdentity); await fs.unlink(entry.file); summary.folderBytes -= entry.bytes; }
     catch (e) { summary.notices.push(String(e)); }
   }
-  const fresh = await scan(file, extraProtected);
+  const fresh = await scan(location, extraProtected);
   fresh.summary.notices = [...new Set([...summary.notices,...fresh.summary.notices])];
   if (fresh.summary.folderBytes > fresh.summary.budgetBytes) fresh.summary.notices.push('The storage target cannot be met without deleting protected or unverified versions. They were kept.');
   return fresh.summary;
 }
-export async function setVersionBudget(file: string, bytes: number) {
+export async function setVersionBudget(location: PaperLocation, bytes: number) {
   historyBudgetSchema.parse(bytes);
-  const inspected = await scan(file);
+  const inspected = await scan(location);
   if (!inspected.safe) throw new Error('History could not be verified. Existing settings and versions were kept.');
-  const home = await privateDirectory(path.dirname(file), '.modern-editor');
-  await writeJSON(path.join(home,'history-settings.json'), { schemaVersion:1, budgetBytes:bytes }, 10000);
-  return pruneVersions(file);
+  await paperLocation(location.path, location.directory, location.fileIdentity);
+  const home = await privateDirectory(location.directory.path, '.modern-editor');
+  await atomicWrite(path.join(home,'history-settings.json'), serializeJSON({ schemaVersion:1, budgetBytes:bytes }, 10000), async () => { await paperLocation(location.path, location.directory, location.fileIdentity); });
+  return pruneVersions(location);
 }

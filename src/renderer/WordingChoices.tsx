@@ -14,7 +14,7 @@ export function WordingChoices({ comment, busy, quickBusy, onChoose, onQuick }: 
           {alternatives.map((a, i) => <option key={a.id} value={a.id} disabled={a.original !== comment.original}>{i + 1}. {a.label}{a.draft === undefined ? '' : ' · edited'}{a.original !== comment.original ? ' · earlier passage' : ''}</option>)}
         </select>
       </label> : null}
-      {comment.decision === 'open' && <button className="text-button" disabled={quickBusy || busy || !comment.original || alternatives.length >= 30} title="Sol · low effort · nearby passage only. Adds one saved choice; keeps your current wording." onClick={onQuick}>{quickBusy ? 'Codex working…' : 'Quick alternative'}</button>}
+      {comment.decision === 'open' && <button className="text-button" disabled={quickBusy || busy || !comment.original || alternatives.length >= 30} title="Sol · Low effort · uses the nearby passage and this discussion to add a wording choice." onClick={onQuick}>{quickBusy ? 'Codex working…' : 'Quick alternative'}</button>}
     </div>
     {alternatives.length > 1 && selected?.reason && <p className="wording-reason">{selected.reason}</p>}
   </div>;

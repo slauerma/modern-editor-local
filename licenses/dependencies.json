@@ -1,6 +1,17 @@
 {
-  "lockfileSha256": "06ecb4b3e5091473f27c03842d3bdd99b2bfcb0c2fc6d26eb33fb146ac53b3c4",
+  "lockfileSha256": "efdc9ffd839e92e68d561fa596086633b937b037c75bedeb842dc506df70b707",
   "packages": [
+    {
+      "name": "@codemirror/autocomplete",
+      "version": "6.20.4",
+      "license": "MIT",
+      "development": false,
+      "optional": false,
+      "installed": true,
+      "noticeFiles": [
+        "node_modules/@codemirror/autocomplete/LICENSE"
+      ]
+    },
     {
       "name": "@codemirror/commands",
       "version": "6.11.1",
@@ -497,7 +508,7 @@
     },
     {
       "name": "@openai/codex",
-      "version": "0.163.0",
+      "version": "0.170.0",
       "license": "Apache-2.0",
       "development": false,
       "optional": false,
@@ -507,7 +518,7 @@
     {
       "name": "@openai/codex-darwin-arm64",
       "declaredName": "@openai/codex",
-      "version": "0.163.0-darwin-arm64",
+      "version": "0.170.0-darwin-arm64",
       "license": "Apache-2.0",
       "development": false,
       "optional": true,
@@ -516,7 +527,7 @@
     },
     {
       "name": "@openai/codex-darwin-x64",
-      "version": "0.163.0-darwin-x64",
+      "version": "0.170.0-darwin-x64",
       "license": "Apache-2.0",
       "development": false,
       "optional": true,
@@ -525,7 +536,7 @@
     },
     {
       "name": "@openai/codex-linux-arm64",
-      "version": "0.163.0-linux-arm64",
+      "version": "0.170.0-linux-arm64",
       "license": "Apache-2.0",
       "development": false,
       "optional": true,
@@ -534,7 +545,7 @@
     },
     {
       "name": "@openai/codex-linux-x64",
-      "version": "0.163.0-linux-x64",
+      "version": "0.170.0-linux-x64",
       "license": "Apache-2.0",
       "development": false,
       "optional": true,
@@ -543,7 +554,7 @@
     },
     {
       "name": "@openai/codex-win32-arm64",
-      "version": "0.163.0-win32-arm64",
+      "version": "0.170.0-win32-arm64",
       "license": "Apache-2.0",
       "development": false,
       "optional": true,
@@ -552,7 +563,7 @@
     },
     {
       "name": "@openai/codex-win32-x64",
-      "version": "0.163.0-win32-x64",
+      "version": "0.170.0-win32-x64",
       "license": "Apache-2.0",
       "development": false,
       "optional": true,
@@ -1215,6 +1226,10 @@
     }
   ],
   "notices": [
+    {
+      "path": "node_modules/@codemirror/autocomplete/LICENSE",
+      "sha256": "05c6130cda97e7600ca91427a41e8a065efcf82365fc0293e7de80faec494c07"
+    },
     {
       "path": "node_modules/@codemirror/commands/LICENSE",
       "sha256": "05c6130cda97e7600ca91427a41e8a065efcf82365fc0293e7de80faec494c07"

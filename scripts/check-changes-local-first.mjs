@@ -1,3 +1,4 @@
+import { editorWindowProbe } from './editor-window-probe.mjs';
 // Native Electron + real TeX. Controlled Sol responses exercise publication order.
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -25,7 +26,7 @@ const injection = [
   "globalThis.__localFirstProbe=probe;"
 ].join('\n');
 await build({ entryPoints: [path.join(appRoot, 'src/main/index.ts')], outfile: path.join(copy, 'dist/main.cjs'), bundle: true, platform: 'node', format: 'cjs', target: 'node22', external: ['electron'],
-  plugins: [{ name: 'local-first-probe', setup(b) { b.onLoad({ filter: /src\/main\/index\.ts$/ }, async a => ({ contents: await fs.readFile(a.path, 'utf8') + injection, loader: 'ts' })); } }] });
+  plugins: [editorWindowProbe(injection)] });
 const reader = await build({ stdin: { contents: "import {EditorView} from '@codemirror/view';import {undoDepth} from '@codemirror/commands';window.checkRead=()=>{let v=EditorView.findFromDOM(document.querySelector('.source-pane .cm-content'));return {text:v.state.doc.toString(),undo:undoDepth(v.state)};};window.checkWrite=text=>{let v=EditorView.findFromDOM(document.querySelector('.source-pane .cm-content'));v.dispatch({changes:{from:0,to:v.state.doc.length,insert:text}});};", resolveDir: appRoot }, bundle: true, write: false, format: 'iife', platform: 'browser' });
 const before = String.raw`\documentclass{article}
 \title{A readable comparison}\author{Synthetic test}\date{}

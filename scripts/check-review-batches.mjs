@@ -1,3 +1,4 @@
+import { editorWindowProbe } from './editor-window-probe.mjs';
 // Native UI regression with controlled batches; no account or real paper.
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -26,12 +27,12 @@ codex.client.run=async(prompt,schema,progress,effort,fast,reader)=>{
 codex.client.cancel=async()=>{probe.stop?.();};
 CodexClient.prototype.listModels=async()=>{
   probe.catalog++;if(probe.failCatalog)throw Error('Synthetic catalog unavailable');
-  return ['gpt-6.1-sol','gpt-6-astra','gpt-6-luna'].map((id,i)=>({id,name:id,isDefault:i===0,efforts:['low','medium','high'],fast:true,images:true,hidden:probe.upgrade&&i===1,upgrade:probe.upgrade&&i===1?'gpt-6.1-sol':null}));
+  return ['gpt-6.2-sol','gpt-6-astra','gpt-6-luna'].map((id,i)=>({id,name:id,isDefault:i===0,efforts:['low','medium','high','xhigh'],fast:true,images:true,hidden:probe.upgrade&&i===1,upgrade:probe.upgrade&&i===1?'gpt-6.2-sol':null}));
 };
 globalThis.__batchProbe=probe;
 `;
 await build({ entryPoints: [path.join(repo, 'src/main/index.ts')], outfile: path.join(copy, 'dist/main.cjs'), bundle: true, platform: 'node', format: 'cjs', target: 'node22', external: ['electron'],
-  plugins: [{ name: 'batch-probe', setup(b) { b.onLoad({ filter: /src\/main\/index\.ts$/ }, async a => ({ contents: await fs.readFile(a.path, 'utf8') + injection, loader: 'ts' })); } }] });
+  plugins: [editorWindowProbe(injection)] });
 const draft = 'The proof are short. The result are useful. The claim are clear.';
 const paper = path.join(root, 'paper'); await fs.mkdir(paper, { recursive: true });
 const file = path.join(paper, 'main.txt'); await fs.writeFile(file, draft);
@@ -58,17 +59,17 @@ try {
   await page.getByLabel('Review model', { exact: true }).selectOption('gpt-6-astra');
   await poll(() => button('Refresh models').isEnabled(), 'saved selection');
   await application.evaluate(() => { globalThis.__batchProbe.upgrade = true; });
-  await button('Refresh models').click(); await button('Choose gpt-6.1-sol').waitFor();
+  await button('Refresh models').click(); await button('Choose gpt-6.2-sol').waitFor();
   assert.equal(await page.getByLabel('Review model', { exact: true }).inputValue(), 'gpt-6-astra');
   assert.equal(await page.getByLabel('Instructions for this review').inputValue(), 'Keep my wording.');
   await shot('01-model-refresh-notice');
-  await button('Choose gpt-6.1-sol').click();
-  await poll(() => page.getByLabel('Review model', { exact: true }).inputValue().then(v => v === 'gpt-6.1-sol'), 'explicit replacement');
+  await button('Choose gpt-6.2-sol').click();
+  await poll(() => page.getByLabel('Review model', { exact: true }).inputValue().then(v => v === 'gpt-6.2-sol'), 'explicit replacement');
   await poll(() => button('Refresh models').isEnabled(), 'replacement saved');
   assert.equal(await page.getByLabel('Review model', { exact: true }).locator('option[value="gpt-6-astra"]').count(), 0);
   await application.evaluate(() => { globalThis.__batchProbe.failCatalog = true; });
   await button('Refresh models').click(); await page.getByText('Synthetic catalog unavailable', { exact: false }).waitFor();
-  assert.equal(await page.getByLabel('Review model', { exact: true }).inputValue(), 'gpt-6.1-sol');
+  assert.equal(await page.getByLabel('Review model', { exact: true }).inputValue(), 'gpt-6.2-sol');
   await application.evaluate(() => { globalThis.__batchProbe.failCatalog = false; });
   await button('Retry').click(); await poll(() => button('Start review').isEnabled(), 'refreshed');
   receipt.checks.push('Refresh shows migration metadata without changing model or instructions; explicit replacement persists; hidden alternatives stay hidden; failed refresh preserves selection.');

@@ -1,3 +1,4 @@
+import { editorWindowProbe } from './editor-window-probe.mjs';
 // Synthetic native workflow: real persistence/TeX/PDFs; model calls are disabled.
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -18,7 +19,7 @@ await fs.cp(path.join(appRoot, 'dist'), path.join(copy, 'dist'), { recursive: tr
 await fs.symlink(path.join(appRoot, 'node_modules'), path.join(copy, 'node_modules'), 'dir');
 await fs.writeFile(path.join(copy, 'package.json'), JSON.stringify({ name:'writing-check', version:JSON.parse(await fs.readFile(path.join(appRoot,'package.json'),'utf8')).version, main:'dist/main.cjs', private:true }));
 const injection = `
-ipcMain.removeHandler('setup:models');ipcMain.handle('setup:models',()=>[{id:'gpt-6.1-sol',name:'Test Sol',efforts:['low','medium','high','xhigh','max'],images:true,fast:true,isDefault:true}]);
+handlers.set('setup:models',()=>[{id:'gpt-6.2-sol',name:'Test Sol',efforts:['low','medium','high','xhigh','max'],images:true,fast:true,isDefault:true}]);
 const probe={file:null,save:null,builds:0,modelCalls:0,pdfReads:0,pdfIds:[],completedBuilds:[],dialogs:0,artifacts:[]};
 dialog.showOpenDialog=async()=>({canceled:false,filePaths:[probe.file]});
 dialog.showSaveDialog=async(_,options)=>{probe.dialogs++;probe.dialog=options;return {canceled:!probe.save,filePath:probe.save};};
@@ -35,7 +36,7 @@ changesPdf.build=async input=>{const artifact=await originalComparison(input);pr
 globalThis.__writingProbe=probe;globalThis.__writingProjects=projects;globalThis.__writingCompiler=compiler;globalThis.__writingChanges=changesPdf;
 `;
 await build({ entryPoints:[path.join(appRoot,'src/main/index.ts')], outfile:path.join(copy,'dist/main.cjs'), bundle:true, platform:'node', format:'cjs', target:'node22', external:['electron'],
-  plugins:[{name:'writing-probe',setup(b){b.onLoad({filter:/src\/main\/index\.ts$/},async a=>({contents:await fs.readFile(a.path,'utf8')+injection,loader:'ts'}));}}] });
+  plugins: [editorWindowProbe(injection)] });
 const reader = await build({stdin:{contents:`
 import {EditorView} from '@codemirror/view';
 import {undoDepth} from '@codemirror/commands';
@@ -221,8 +222,10 @@ try {
   assert.deepEqual(await pairGeometry(),geometryBefore);
   const afterChat=await probe();assert.equal(afterChat.builds,beforeChat.builds);assert.equal(afterChat.pdfReads,beforeChat.pdfReads);assert.equal(afterChat.modelCalls,beforeChat.modelCalls);
   receipt.checks.push('Floating Side Chat moves, resizes and collapses over real PDFs without changing either geometry, reading scroll, PDF reads, builds or model requests; the unsent draft is retained.');
-  await page.locator('.pdf-review-region.tentative').first().click();
+  const linkedMarker = page.locator('.pdf-review-region.tentative').first();
+  await linkedMarker.focus(); await page.keyboard.press('Enter');
   await popup().waitFor();
+  await poll(() => popup().evaluate(el => el === document.activeElement), 'linked inspector focus');
   assert.match(await popup().innerText(),/Only weak monotonicity/);
   assert.deepEqual(await pairGeometry(),geometryBefore);
   await screenshot('02-popup-inspector');
@@ -233,6 +236,7 @@ try {
   await page.mouse.move(box.x+50,box.y+18);await page.mouse.down();await page.mouse.move(box.x-200,box.y+60,{steps:5});await page.mouse.up();
   assert.deepEqual(await pairGeometry(),geometryBefore);
   await button('Back to PDFs').click();
+  assert(await linkedMarker.evaluate(el => el === document.activeElement));
   receipt.checks.push('Click the actual changed text to open its reason and diff. Expand, move and dismiss the inspector without changing either PDF geometry or reading scroll position.');
 
   await choose('first');
@@ -346,6 +350,14 @@ try {
   assert.equal(receipt.rendererErrors.length,0);
   receipt.checks.push('Leaving and returning preserves the PDF session and ordinary workspace; no renderer errors or manuscript writes.');
   await button('Workspace').click();
+  await page.evaluate(() => window.writeWriting(window.readWriting().text.replace('\\end{document}', 'A separate manual sentence.\n\\end{document}')));
+  await button('View ▾').click(); await button('PDF mode').click(); await ready();
+  const manualMarker = page.getByRole('button', {name:/^Manual\/unlinked change edit/}).first().or(page.locator('.pdf-change-note[title^="Manual/unlinked"]')).first();
+  await manualMarker.focus(); await page.keyboard.press('Enter');
+  await poll(() => popup().evaluate(el => el === document.activeElement), 'manual inspector focus');
+  assert.match(await popup().innerText(), /no suggestion in this review session/);
+  await page.keyboard.press('Escape'); assert(await manualMarker.evaluate(el => el === document.activeElement));
+  await button('Workspace').click(); await page.evaluate(text => window.writeWriting(text), source);
   await page.evaluate(() => window.writeWriting(window.readWriting().text.replace('The proof are short.', 'The proof is short.')));
   await button('View ▾').click(); await button('Three panes').click();
   await page.getByRole('combobox', {name:'Viewer format',exact:true}).selectOption('changes');

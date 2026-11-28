@@ -20,6 +20,19 @@ const source = 'A first claim.\nA second claim.';
 const comment = (id: string, original = 'A first claim.') => captureContext(source, commentSchema.parse({ id, title: 'Clarify', explanation: 'Clarify claim.', original, replacement: 'A precise claim.', from: source.indexOf(original), to: source.indexOf(original) + original.length, validity: 'current' }));
 const result = (comments = [comment('new')]): Extract<WaitingResult, { kind: 'review' }> => ({ schemaVersion: 1, id: randomUUID(), kind: 'review', rootFile: 'main.tex', sourceHash: digest(source), createdAt: new Date().toISOString(), comments });
 const defer = () => { let resolve!: () => void; const promise = new Promise<void>(r => { resolve = r; }); return { promise, resolve }; };
+test('reassessment preserves the old discussion and handles an already fixed passage or a later user decision', () => {
+  const old = { ...comment('old'), messages: [{ role: 'user' as const, text: 'Keep the terminology.', createdAt: new Date().toISOString() }] };
+  const fresh = comment('new', 'A second claim.');
+  const answer = { ...result([fresh]), reassessment: { commentId: old.id, original: old.original } };
+  const updated = mergeResult(source, [old], answer, true);
+  assert.equal(updated[0].decision, 'resolved'); assert.equal(updated[0].reassessedAt, answer.createdAt);
+  assert.deepEqual(updated[0].messages, old.messages); assert.equal(updated[1].decision, 'open');
+  assert.deepEqual(mergeResult(source, updated, answer, true), updated);
+  assert.equal(mergeResult(source, [old], { ...answer, comments: [] }, true)[0].decision, 'resolved');
+  assert.equal(mergeResult(source + ' More.', [old], answer, false)[0].decision, 'open');
+  assert.equal(mergeResult(source, [{ ...old, decision: 'dismissed' }], answer, true)[0].decision, 'dismissed');
+});
+
 function fixture(autoAddComments?: () => boolean) {
   let state = initialState(source, [comment('old')]);
   const ready: { id: string; mode: string }[] = []; let canDiscuss = true;
@@ -74,6 +87,17 @@ test('typing during retrieval keeps results waiting and changed context stays un
   // Prefix context at the beginning is empty, but unchanged suffix disambiguates.
   assert.equal(f.state.field(commentsField).length, 2); assert.match(f.state.doc.toString(), /^Changed context/);
   const moved = mergeResult('A first claim. Completely changed context', [], result(), false)[0]; assert.equal(moved.validity, 'unconfirmed');
+});
+test('a full discussion leaves its reply waiting while an independent review is delivered', async () => {
+  const f = fixture(), c = f.input().review.comments[0];
+  f.dispatch({ effects: patchComments.of([{ id: c.id, fields: { messages: Array.from({ length: 500 }, () => ({ role: 'user', text: 'Note', createdAt: '2026-01-01' })) } }]) });
+  const full: WaitingResult = { ...result(), kind: 'reply', commentId: c.id, original: c.original, answer: { reply: 'Another note', replacement: null, packages: [] } };
+  const independent = result([comment('independent', 'A second claim.')]);
+  f.setStored([full, independent]); await f.inbox.refresh();
+  assert.deepEqual(f.stored.map(item => item.id), [full.id]);
+  assert(f.input().review.comments.some(item => item.id === 'independent'));
+  assert.equal(f.input().review.comments[0].messages.length, 500);
+  assert.deepEqual(f.errors, []);
 });
 test('failed recovery leaves an idempotent result; retry never restores an old draft or decision', async () => {
   const f = fixture(); f.fail(true); await f.inbox.refresh();
