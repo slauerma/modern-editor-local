@@ -21,9 +21,9 @@ This repository contains the new Electron implementation; it does not import the
 | React / React DOM | 18.3.1 | MIT; interface rendering. Scheduler and related dependency notices are included. |
 | CodeMirror and Lezer | Exact component versions in the inventory | MIT; source editing, syntax and comparison. Helper dependency notices are included. |
 | PDF.js (`pdfjs-dist`) | 6.4.299 | Apache-2.0; PDF rendering and worker. |
-| OpenAI Codex CLI (`@openai/codex` and native platform packages) | 0.170.0 | Apache-2.0 as declared by the packages; separately installed CLI for AI requests. |
-| Zod | 3.25.76 | MIT; input validation. |
-| Vite / esbuild / Rollup | 7.3.6 / 0.28.2 / 4.63.1 | MIT and their bundled third-party terms; build tools. Vite's module-preload helper can appear in output. |
+| OpenAI Codex CLI (`@openai/codex` and native platform packages) | 0.170.0 | Apache-2.0. ME installs the CLI for AI requests with its locked dependencies. |
+| Zod | 4.6.7 | MIT. Validates inputs. |
+| Vite / esbuild / Rollup | 7.3.7 / 0.28.2 / 4.63.1 | MIT and bundled third-party terms. Vite's module-preload helper can appear in the build output. |
 | TypeScript | 5.9.3 | Apache-2.0 plus its supplied third-party notices; development tool. |
 
 Other development and transitive dependencies are covered by the inventory and collected texts. Some optional packages target other operating systems and are not installed here; they are identified as such, not represented as inspected binaries.
