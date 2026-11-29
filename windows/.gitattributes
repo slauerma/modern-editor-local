@@ -1,0 +1,5 @@
+# These files are verified against byte hashes in the source tree.
+package-lock.json text eol=lf
+resources/tex-support/tcilatex.tex text eol=lf
+fixtures/sample/main.tex text eol=lf
+fixtures/audit-paper/main.tex text eol=lf

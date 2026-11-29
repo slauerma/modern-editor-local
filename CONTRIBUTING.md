@@ -1,5 +1,7 @@
 # Contributing
 
+The Mac editor at the repository root is the upstream project. It must install, build, run, test, and package with the entire `windows/` folder removed. Make Windows-specific changes in that folder. Port selected Mac changes downstream from the root into the fork.
+
 Keep changes focused and describe the user-visible problem, the resulting
 behavior, and how you checked it. Use synthetic papers when reporting bugs or
 adding examples. Follow [SECURITY.md](SECURITY.md) for possible vulnerabilities.

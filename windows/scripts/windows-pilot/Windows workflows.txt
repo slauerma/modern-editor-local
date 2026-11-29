@@ -1,0 +1,80 @@
+Modern Editor | Windows pilot
+
+For terminal-only checks on disposable manuscripts, run
+    "8 - Test MiKTeX headless.cmd" "C:\path\to\pdflatex.exe"
+from an existing command prompt in this folder. Use the selected installation's
+full path, or omit the argument to use the registered MiKTeX installation.
+The runner checks ten compilation and PDF workflows plus a two-page paper and
+a four-slide SWP deck. Both examples are edited, saved, reopened and compiled
+in a fresh guest-local folder, using the same services as the editor. It writes
+Results\miktex-headless-*.json. It skips both desktop viewer checks.
+
+To test just one LuaLaTeX paper, pass the full path to pdflatex.exe inside
+the disposable MiKTeX installation, followed by lua-only. This builds a private
+format and checks the Unicode text and dependencies of the resulting PDF.
+
+The steps below open desktop windows and are intended for manual use.
+
+For compilation with the MiKTeX already installed in Windows, double-click
+    7 - Test MiKTeX compilation.cmd
+Run it directly from this shared folder. It compiles disposable papers including
+an article, a bibliography and an SWP-style slide. It checks PDF navigation,
+previews and the rendered figures, exercises Stop, and tries XeLaTeX and
+LuaLaTeX on a short Unicode paper. Leave the test windows open until the
+command window prints the final result.
+To test a specific local MiKTeX installation, drag its pdflatex.exe onto
+the Step 7 launcher. The controller and editor windows use the same selection
+available through Choose in Settings.
+The launcher writes Results/miktex-*.json. Missing tools or packages are
+listed in the report. The test does not download or install packages.
+
+After Step 5, run 6 - Finish installer check.cmd from the same folder.
+It opens the installed editor from a temporary Start-menu shortcut with fresh
+and existing test profiles. It checks closing, update and uninstall, and
+lists which registered MiKTeX tools are present. It writes one report under
+Results/installer-*.json. You can leave the test windows alone.
+
+If you have completed Step 4, open the same shared folder in Windows and run
+    5 - Check installation and TeX.cmd
+This tests installation, first launch, update, uninstall and TeX/PDF on
+disposable files. It writes Results/install-tex-*.json for the Mac to read.
+If it finds one complete TeX Live installation in a custom location, choose
+Yes to use it for this test. You can also drag a known TeX Live latexmk.exe
+onto the Step 5 launcher.
+
+For the full set of tests on a new Windows machine, double-click
+    4 - Run remaining Windows checks.cmd
+Leave the test windows alone. This run uses new disposable manuscripts and a
+local test responder. It requires no account or sign-in. It writes one port
+report under Results in the shared folder for the Mac to read.
+
+The checks cover the editor's storage and process tests, an interrupted
+unsaved draft, recovery of a damaged review, parallel papers, TeX/PDF and
+a per-user install, update and uninstall inside a disposable test directory. If launched from a
+network share, the run also checks eight storage cases on that share.
+The TeX/PDF cases use the selected Windows TeX installation, including
+pdfLaTeX, BibTeX, SyncTeX, Beamer and the packages named by the report.
+A missing tool or package is recorded separately. If TeX Live is installed
+outside its standard location, drag its latexmk.exe onto the checks launcher.
+A paper opened by this run is disposable. An interrupted-edit test
+intentionally closes one test editor abruptly, then reopens the draft.
+
+To use the editor yourself, double-click Open Modern Editor.cmd. Choose
+Try the working sample, or open a guest-local copy of a .tex or .txt paper.
+Keep one writer per paper. Open Settings and use Sign in for ME when you want
+hosted Review or Side Chat. This launcher keeps its own profile under
+%LOCALAPPDATA%\Modern Editor Personal. Your previous test sign-in stays in
+its original test profile. In Settings you can select MiKTeX's pdflatex.exe
+or TeX Live's latexmk.exe. Start with a copy of a manuscript you trust
+for compilation.
+
+To check a real SWP deck, open a copy of the deck and its graphics folder in
+ME, make a recognizable edit and Save. Compile and check the figure, then
+close the paper in ME. Open the same copy in SWP 5.5 and confirm that SWP
+shows the figure and edited passage. Keep the original deck separate.
+
+
+For a persistent Start-menu installation, close the editor and use
+Install Modern Editor for me.cmd. Use the same action on a newer kit to
+upgrade. Uninstall Modern Editor for me.cmd removes the installed programs
+and shortcut and preserves the personal profile and paper folders.

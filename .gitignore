@@ -1,6 +1,7 @@
 # Publish only the source tree and the documents listed here.
 /*
 !/.gitignore
+!/.npmignore
 !/README.md
 !/TESTING.md
 !/PRIVACY.md
@@ -20,6 +21,7 @@
 !/package.json
 !/package-lock.json
 !/tsconfig.json
+!/windows/
 !/src/
 !/tests/
 !/scripts/

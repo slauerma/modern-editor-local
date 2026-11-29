@@ -1,0 +1,32 @@
+Modern Editor — manuscript save and recovery
+
+In Windows File Explorer, open this kit and double-click "Run manuscript tests.cmd".
+Keep the kit files together. The launcher selects Arm64 or x64, checks the
+archives, and unpacks a fresh editor on the guest's local NTFS drive. Allow a
+few minutes. The test controls its own windows and uses disposable papers.
+It requires no sign-in, developer tools or TeX installation.
+
+The tests create, edit, save and reopen manuscripts, including names with
+spaces and Unicode, mixed line endings, UTF-8 byte-order marks, review-only
+saves and older paper folders containing reviews and backups for multiple
+papers. They check Windows file identity and permissions, an NTFS data
+stream, a held file lock, and changes made by another writer during Save.
+Two disposable writers are forcibly stopped on opposite sides of source
+replacement. A new process checks which version is on disk and recovers
+the draft and review. A separate example models a missing original filename
+and exercises Recover source and export to a new file.
+
+The console prints PASS or FAIL. Results beside the launcher contains a
+result-*.json for each run, including the build and outcome of each case.
+If the shared folder is read-only, use the guest-local result path printed
+in the console. Each run gets a unique folder under
+%LOCALAPPDATA%\Modern Editor Pilot.
+
+Optional shared-folder trial
+
+After the NTFS run, open the kit through the Mac share or its Windows mapped
+drive and double-click "Run shared folder tests.cmd". This writes its own
+disposable papers beside the launcher and repeats the byte, conflict and
+interruption checks on that filesystem. The profile stays on the guest drive.
+The separate report identifies the network-share run. Passing runs remove
+their disposable shared papers. A failed run keeps them for inspection.

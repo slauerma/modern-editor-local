@@ -1,0 +1,19 @@
+Modern Editor - Windows save and reopen
+
+1. In Windows 11 in Parallels, open this folder in File Explorer. Keep all the
+   kit files together. You can run it directly from the Mac shared folder.
+2. Double-click "Run Windows tests.cmd". The launcher selects Arm64 or x64
+   automatically and unpacks the editor on your local Windows drive. Leave the
+   two editor windows to the test. The first launch opens a disposable paper,
+   accepts a suggested edit, checks the source is still unchanged, saves and
+   quits. The second launch checks the saved paper and its comment History.
+3. The console prints PASS or FAIL and the result path. The small JSON file is
+   in Results next to the launcher. If the shared folder is read-only, use the
+   local result path printed in the console. This file is enough for diagnosis
+   in most cases. Press any key to close the console.
+
+This is the offline first Windows pilot. It needs ordinary user access to a
+local NTFS drive. Electron and the storage helper are included. The test uses
+its own profile and sample. It needs no account, TeX installation, developer
+tools, or internet connection. Each run gets a new folder under
+%LOCALAPPDATA%\Modern Editor Pilot. The saved sample and result stay there.

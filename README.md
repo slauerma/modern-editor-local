@@ -6,7 +6,7 @@ A local desktop editor for LaTeX source, compiled PDF reading, and Codex-assiste
 
 **Version 1.9.0** lets you review two papers side by side, ask for a fresh opinion on a rewritten passage, and complete LaTeX references as you type. [Changelog](CHANGELOG.md#190--paper-windows-and-review-continuity)
 
-This is a personal project, kept lean for individual use. **macOS is the currently validated platform. Windows is not yet supported.** The repository contains development source; there is no packaged application or installer.
+The repository root is the main **macOS editor**. Its setup, build, tests, and release run independently. The [Windows fork](windows/README.md) has its own source and setup instructions under `windows/`. Both versions are distributed here as source.
 
 ## Start here
 

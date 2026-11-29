@@ -1,0 +1,55 @@
+Modern Editor 1.9.0 | Windows Arm64 | Review and Side Chat pilot
+
+In Windows File Explorer, open this kit directly from the Parallels shared
+folder you used for milestone 2. The launcher unpacks the editor onto the
+guest's local NTFS drive and creates the disposable manuscripts there.
+Allow about 2 GB of guest disk space. Use your ordinary Windows account and
+keep one editor per test paper.
+
+1. Double-click "1 - Run offline checks.cmd". Leave the editor windows alone
+   during this run. It verifies the package and managed CLI, reruns 17 local
+   manuscript storage cases and exercises Stop, process exit, paper ownership
+   and recovery. A local test responder then handles a Review and a separate
+   Side Chat question through the bundled CLI and real editor. The console
+   must end with LOOPBACK_PASS. This action needs no account or Internet.
+   A failure records where it stopped. Return that result before proceeding.
+
+2. With internet access, double-click "2 - Run signed-in pilot.cmd". The kit
+   checks that this exact build passed step 1 on this Windows guest. It creates
+   a fresh disposable manuscript, a second comparison paper and a separate
+   editor sign-in store. Follow the prompts at the top of the editor window.
+
+   - Click "Sign in for ME..." in Settings. Complete ChatGPT sign-in in the
+     guest's default browser and return to the editor. Enter credentials only
+     in that browser. The editor supplies the manuscript and request.
+   - Click "Start review" when prompted. The paper has two group counts and an
+     incorrect total. If the new proposal corrects the total, click "Accept",
+     then "Save" when prompted. Use the editor's Save action or Ctrl+S.
+   - After the editor reopens, the pilot changes a batch code in the source
+     buffer. Leave it unsaved. Click "Ask Codex" when prompted. The request
+     asks for the new code and both counts without supplying their values.
+     After the answer appears and the pilot confirms the disk still holds
+     the earlier code, click "Save" again when prompted.
+   - Let the editor close and reopen for the final history and paper-ownership
+     checks. Wait for the console result. The run asks your account for one
+     Review and one Side Chat answer. Each turn can use several model calls.
+     A wrong answer is recorded as a failure
+     even when the connection works. No TeX setup is needed.
+
+3. The launcher writes the JSON reports to "Results" beside the launchers.
+   When you run from the shared folder, you can open them directly on the Mac.
+   If Results is read-only, the console prints the local Windows report path.
+   The reports identify the build, test stages and separate channel outcomes.
+   The console also prints the private test folder beneath
+   %LOCALAPPDATA%\Modern Editor Pilot. It holds the disposable papers, local
+   histories and, for step 2, the run's sign-in store. Keep that folder in the
+   guest. After reviewing the results and closing the editor you can delete
+   that individual run folder to remove its local sign-in data.
+
+Optional shared-folder storage regression
+
+Open the complete kit from a Windows network share or its mapped drive and
+double-click "Run shared folder tests.cmd". It repeats the eight M2 storage
+cases there and returns a separate JSON. The Codex papers and sign-in always
+belong on the guest-local disk. The optional share trial is independent of
+the signed-in action.
